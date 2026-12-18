@@ -1,0 +1,12 @@
+{
+  "name": "rework",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "bridge": "node bridge/server.mjs",
+    "test": "node --test bridge/prompt.test.mjs"
+  },
+  "dependencies": {
+    "@cursor/sdk": "^1.6.0"
+  }
+}

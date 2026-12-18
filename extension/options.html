@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <title>Rework</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        font-family: ui-sans-serif, system-ui, sans-serif;
+        background: #111;
+        color: #f3f3f3;
+      }
+      body {
+        max-width: 640px;
+        margin: 40px auto;
+        padding: 0 20px 48px;
+      }
+      h1 {
+        font-size: 28px;
+        margin-bottom: 8px;
+      }
+      p, li {
+        color: #d4d4d8;
+        line-height: 1.5;
+      }
+      ol {
+        padding-left: 20px;
+      }
+      code {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        color: #f4f4f4;
+      }
+      form {
+        display: flex;
+        flex-direction: column;
+        gap: 14px;
+        margin-top: 28px;
+      }
+      label {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+      input {
+        min-height: 44px;
+        padding: 0 12px;
+        border-radius: 8px;
+        border: 1px solid #3a3a3a;
+        background: #242424;
+        color: inherit;
+        font: inherit;
+      }
+      input:focus-visible {
+        outline: 1px solid #f4f4f4;
+        outline-offset: 2px;
+      }
+      button {
+        min-height: 44px;
+        width: fit-content;
+        padding: 0 16px;
+        border: 0;
+        border-radius: 8px;
+        background: #f4f4f4;
+        color: #111;
+        font: inherit;
+        font-weight: 700;
+      }
+      .status {
+        min-height: 1.4em;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>Rework</h1>
+    <p>Нижняя панель на странице. Ткните в элемент, поменяйте визуальные свойства и отправьте их в код проекта.</p>
+    <ol>
+      <li>Chrome → Расширения → Режим разработчика → Загрузить распакованное → папка <code>extension</code>.</li>
+      <li>В терминале из папки инструмента: <code>npm run bridge</code>.</li>
+      <li>Создайте <code>bridge/.env</code> со строкой <code>CURSOR_API_KEY=…</code>. Ключ берётся в Cursor Dashboard → Integrations.</li>
+      <li>Укажите папку проекта, в котором лежит код открытой страницы. Это не папка расширения, если сайт собран в другом репозитории.</li>
+      <li>На странице нажмите «Выбрать», измените свойства и нажмите Rework.</li>
+    </ol>
+    <form id="settings">
+      <label>
+        <span>Папка проекта</span>
+        <input id="project" name="project" type="text" spellcheck="false" autocomplete="off" placeholder="/Users/name/dev/app" />
+      </label>
+      <label>
+        <span>Адрес моста</span>
+        <input id="bridge" name="bridge" type="text" spellcheck="false" autocomplete="off" />
+      </label>
+      <button type="submit">Сохранить</button>
+      <p class="status" id="status" role="status"></p>
+    </form>
+    <script src="options.js" type="module"></script>
+  </body>
+</html>
