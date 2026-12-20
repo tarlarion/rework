@@ -103,21 +103,30 @@
     'padding-top', 'padding-right', 'padding-bottom', 'padding-left',
     'border-width', 'border-radius', 'outline-width', 'top', 'right', 'bottom', 'left', 'gap',
   ])
-  const KNOWN = new Set(GROUPS.flatMap(([, props]) => props.map(([name]) => name)))
+  const KNOWN = new Set([...GROUPS.flatMap(([, props]) => props.map(([name]) => name)), 'grid-template-columns', 'grid-template-rows'])
   const SKIP_COMPONENTS = new Set(['Fragment', 'Suspense', 'StrictMode', 'Router', 'Route', 'Routes', 'Provider', 'Consumer', 'Link', 'Outlet', 'Switch', 'Transition', 'Context'])
 
   const state = {
     enabled: true,
     inspecting: true,
     sending: false,
+    waitEls: [],
     selectedKey: '',
+    selectedKeys: [],
     hoverEl: null,
     sessions: new Map(),
     additions: [],
+    moves: [],
     addPlace: 'after',
     inline: null,
+    comment: '',
     status: '',
     statusKind: '',
+    grid: {
+      numbers: true,
+      sizes: false,
+      areas: true,
+    },
   }
   const restored = new Set()
   let persistTimer = 0
@@ -127,12 +136,18 @@
   let blockTimer = 0
   let inlineHold = false
   let openChoice = null
+  let drag = null
+  let gridListTimer = 0
+  const gridShown = new Set()
+  const gridColor = new WeakMap()
+  let gridColorIndex = 0
+  const GRID_COLORS = ['#1a73e8', '#e37400', '#0d9488', '#9333ea', '#db2777', '#65a30d']
 
   const host = document.createElement('div')
   host.setAttribute('data-rework', '')
   const shadow = host.attachShadow({ mode: 'closed' })
   const cursorStyle = document.createElement('style')
-  cursorStyle.textContent = 'html.rework-inspect, html.rework-inspect * { cursor: crosshair !important; }'
+  cursorStyle.textContent = 'html.rework-inspect, html.rework-inspect * { cursor: default !important; } html.rework-resize-ew, html.rework-resize-ew * { cursor: ew-resize !important; } html.rework-resize-ns, html.rework-resize-ns * { cursor: ns-resize !important; } html.rework-resize-nwse, html.rework-resize-nwse * { cursor: nwse-resize !important; } html.rework-resize-nesw, html.rework-resize-nesw * { cursor: nesw-resize !important; }'
   document.documentElement.classList.add('rework-inspect')
   document.documentElement.append(cursorStyle)
   host.style.display = 'none'
@@ -140,10 +155,36 @@
 
   const hoverBox = box('hover')
   const selectedBox = box('selected')
+  selectedBox.classList.add('is-current')
+  for (const name of ['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w']) {
+    const handle = h('i', { class: `handle ${name}`, title: 'Тяните размер. Shift сохраняет пропорции.' })
+    handle.addEventListener('pointerdown', (event) => startResize(event, name))
+    selectedBox.append(handle)
+  }
+  selectedBox.append(selectionToolbar())
+  const selectLayer = h('div', { class: 'select-layer' })
+  const dropLine = h('div', { class: 'drop-line', hidden: true })
+  const waitLayer = h('div', { class: 'wait-layer' })
   const popover = h('section', { class: 'popover', hidden: true, role: 'dialog', 'aria-label': 'Свойства элемента' })
   const popoverHead = h('div', { class: 'popover-head', title: 'Потяните, чтобы переместить' })
   const popoverBody = h('div', { class: 'popover-body' })
-  popover.append(popoverHead, popoverBody)
+  const commentInput = h('textarea', {
+    class: 'comment',
+    rows: '3',
+    spellcheck: 'true',
+    placeholder: 'Что сделать, даже если стили не менялись',
+    'aria-label': 'Комментарий',
+  })
+  commentInput.addEventListener('input', () => {
+    state.comment = commentInput.value
+    updateDock()
+    persistDraft()
+  })
+  const commentBox = h('div', { class: 'comment-box' }, [
+    h('span', {}, ['Комментарий']),
+    commentInput,
+  ])
+  popover.append(popoverHead, popoverBody, commentBox)
 
   const settings = h('section', { class: 'settings', hidden: true, role: 'dialog', 'aria-label': 'Подключение проекта' })
   const projectInput = h('input', {
@@ -171,6 +212,33 @@
     title: 'Выбор элемента',
     onclick: () => setInspecting(!state.inspecting),
   }, [cursorIcon()])
+  const gridButton = h('button', {
+    type: 'button',
+    class: 'inspect',
+    'aria-pressed': 'false',
+    'aria-label': 'Линии сетки',
+    title: 'Линии сетки',
+    onclick: () => toggleGrid(),
+  }, [icon('grid')])
+  const gridOverlay = h('div', { class: 'page-grid', hidden: true })
+  const gridList = h('div', { class: 'grid-list' })
+  const gridPanel = h('section', { class: 'popover grid-panel', hidden: true, role: 'dialog', 'aria-label': 'CSS-сетки' }, [
+    h('div', { class: 'popover-head', title: 'Потяните, чтобы переместить' }, [
+      h('span', { class: 'grip', title: 'Переместить панель' }),
+      h('div', { class: 'popover-copy' }, [
+        h('strong', { class: 'popover-title' }, ['Сетки']),
+      ]),
+      h('button', { type: 'button', class: 'close', 'aria-label': 'Закрыть', onclick: () => toggleGrid(false) }, ['Закрыть']),
+    ]),
+    h('div', { class: 'grid-body' }, [
+      h('div', { class: 'grid-options' }, [
+        gridOption('numbers', 'Номера линий'),
+        gridOption('sizes', 'Размеры дорожек'),
+        gridOption('areas', 'Имена областей'),
+      ]),
+      gridList,
+    ]),
+  ])
   const addMenu = h('div', { class: 'add-menu', hidden: true, role: 'menu' }, [
     h('div', { class: 'grip', title: 'Переместить панель' }),
     h('div', { class: 'add-place', role: 'radiogroup', 'aria-label': 'Куда поставить' }, [
@@ -228,6 +296,7 @@
       'Rework',
     ]),
     inspectButton,
+    gridButton,
     h('div', { class: 'target' }, [targetName, statusLine]),
     dot,
     settingsButton,
@@ -242,7 +311,7 @@
     spellcheck: 'true',
     'aria-label': 'Текст на странице',
   })
-  const root = h('div', { class: 'root' }, [hoverBox, selectedBox, popover, settings, addMenu, dock, inlineEditor])
+  const root = h('div', { class: 'root' }, [gridOverlay, hoverBox, selectedBox, selectLayer, dropLine, waitLayer, popover, settings, gridPanel, addMenu, dock, inlineEditor])
   const styleTag = document.createElement('style')
   shadow.append(styleTag, root)
 
@@ -276,11 +345,14 @@
     placeAddMenu()
   })
   enableDrag(popover, 'popover', '.popover-head')
+  enableResize(popover)
   enableDrag(settings, 'settings', '.popover-head')
   enableDrag(dock, 'dock', '.brand, .target')
   enableDrag(addMenu, 'add', '.grip')
+  enableDrag(gridPanel, 'grid', '.popover-head')
   new MutationObserver(() => {
     if (state.additions.some((item) => !item.node?.isConnected)) additionsNeedStick()
+    scheduleGridList()
   }).observe(document.documentElement, { childList: true, subtree: true })
 
   chrome.runtime.onMessage.addListener((message) => {
@@ -314,8 +386,10 @@
       bridgeUrl: DEFAULT_BRIDGE,
       projectPath: '',
       panelPositions: {},
+      pageGrid: null,
     })
     applyPanelPositions(stored.panelPositions)
+    applyStoredGrid(stored.pageGrid)
     state.enabled = stored.enabled !== false
     projectInput.value = stored.projectPath || ''
     bridgeInput.value = stored.bridgeUrl || DEFAULT_BRIDGE
@@ -376,13 +450,24 @@
   }
 
   function onPointerMove(event) {
-    if (!state.inspecting || !state.enabled) return
+    if (drag?.movable) {
+      const dx = event.clientX - drag.startX
+      const dy = event.clientY - drag.startY
+      if (!drag.active && Math.hypot(dx, dy) >= 6) beginLayoutDrag()
+      if (drag.active) {
+        updateLayoutDrag(event.clientX, event.clientY)
+        return
+      }
+    }
+    if (!state.inspecting || !state.enabled) {
+      return
+    }
     if (event.composedPath().includes(host)) {
       state.hoverEl = null
       scheduleSync()
       return
     }
-    state.hoverEl = uppermost(pageTarget(event.clientX, event.clientY))
+    state.hoverEl = hoverTarget(event.clientX, event.clientY)
     scheduleSync()
   }
 
@@ -407,14 +492,61 @@
   function onPointerDown(event) {
     if (openChoice && !event.composedPath().includes(host)) closeChoice()
     if (!state.inspecting || !state.enabled) return
-    if (event.composedPath().includes(host)) return
+    if (event.composedPath().includes(host)) {
+      const node = event.composedPath().find((item) => item instanceof Element)
+      if (!node?.closest('.picker, .tool')) closeCanvasPicker()
+      return
+    }
     armPageBlock()
     stopPageGesture(event)
-    const target = uppermost(pageTarget(event.clientX, event.clientY))
-    if (target) select(target)
+    const hit = pageTarget(event.clientX, event.clientY)
+    if (event.detail > 1) {
+      const selected = state.sessions.get(state.selectedKey)?.el
+      const deeper = selected && hit ? drillTarget(selected, hit) : null
+      if (!deeper && selected?.isConnected && hit && (hit === selected || selected.contains(hit))) beginInline(selected)
+      return
+    }
+    if (event.shiftKey) {
+      const target = uppermost(hit)
+      if (target) select(target, { toggle: true })
+      return
+    }
+    const current = state.sessions.get(state.selectedKey)?.el
+    const inside = current?.isConnected && hit && (hit === current || current.contains(hit))
+    const grabbed = inside ? current : uppermost(hit)
+    if (!inside && grabbed) select(grabbed)
+    if (grabbed && (inside || canDrag(grabbed))) {
+      drag = {
+        el: grabbed,
+        startX: event.clientX,
+        startY: event.clientY,
+        active: false,
+        movable: canDrag(grabbed),
+        drill: inside ? drillTarget(current, hit) : null,
+      }
+    }
   }
 
+  selectedBox.addEventListener('pointerdown', (event) => {
+    if (event.button !== 0 || event.target.closest('.handle, .tool, .picker')) return
+    if (!state.inspecting || !state.enabled || state.sending) return
+    const selected = state.sessions.get(state.selectedKey)?.el
+    if (!selected?.isConnected) return
+    event.preventDefault()
+    event.stopPropagation()
+    const hit = pageTarget(event.clientX, event.clientY)
+    drag = {
+      el: selected,
+      startX: event.clientX,
+      startY: event.clientY,
+      active: false,
+      movable: canDrag(selected),
+      drill: drillTarget(selected, hit),
+    }
+  })
+
   function onBlockedPageEvent(event) {
+    if (event.type === 'pointerup' || event.type === 'pointercancel') finishLayoutDrag(event.type === 'pointerup')
     if (!isPageGesture(event)) return
     stopPageGesture(event)
     if (event.type === 'click' || event.type === 'auxclick') {
@@ -425,6 +557,17 @@
 
   function onKeyDown(event) {
     if (!state.enabled) return
+    if (drag?.active && event.key === 'Escape') {
+      finishLayoutDrag(false)
+      event.preventDefault()
+      event.stopPropagation()
+      return
+    }
+    if (event.key.startsWith('Arrow') && nudgeSelected(event)) {
+      event.preventDefault()
+      event.stopPropagation()
+      return
+    }
     if (event.key === 'Escape' && openChoice) {
       closeChoice()
       event.preventDefault()
@@ -479,15 +622,20 @@
   function onDoubleClick(event) {
     if (!state.enabled || !state.inspecting || event.composedPath().includes(host)) return
     const target = pageTarget(event.clientX, event.clientY)
-    if (!target) return
+    const selected = state.sessions.get(state.selectedKey)?.el
+    if (!target || !selected?.isConnected || (target !== selected && !selected.contains(target))) return
     event.preventDefault()
     event.stopPropagation()
-    const outer = uppermost(target)
-    if (target !== outer) {
-      select(target)
-      return
-    }
-    beginInline(target)
+    beginInline(selected)
+  }
+
+  function hoverTarget(x, y) {
+    const hit = pageTarget(x, y)
+    if (!hit) return null
+    const selected = selectedElementContaining(hit)
+    if (selected?.isConnected && hit !== selected && selected.contains(hit)) return drillTarget(selected, hit)
+    const outer = uppermost(hit)
+    return selectionElements().includes(outer) ? null : outer
   }
 
   function uppermost(el) {
@@ -513,6 +661,394 @@
     if (style.display === 'none' || style.display === 'contents' || style.visibility === 'hidden') return false
     const rect = el.getBoundingClientRect()
     return rect.width >= 2 && rect.height >= 2
+  }
+
+  function canDrag(el) {
+    if (!canSelect(el) || state.sending || el === document.body) return false
+    if (el.namespaceURI === 'http://www.w3.org/2000/svg') return false
+    const parent = el.parentElement
+    if (!parent || parent === document.documentElement) return false
+    const blocked = new Set(['tr', 'td', 'th', 'thead', 'tbody', 'tfoot', 'table', 'col', 'colgroup', 'option'])
+    if (blocked.has(el.tagName.toLowerCase()) || blocked.has(parent.tagName.toLowerCase())) return false
+    return true
+  }
+
+  function siblingBoxes(parent, el) {
+    return [...parent.children].filter((node) => node !== el && canSelect(node))
+  }
+
+  function beginLayoutDrag() {
+    if (!drag?.el?.isConnected) {
+      drag = null
+      return
+    }
+    drag.active = true
+    const members = dragMembers(drag.el)
+    drag.homes = new Map()
+    drag.fromSelectors = new Map()
+    for (const node of members) {
+      drag.homes.set(node, { parent: node.parentElement, next: node.nextSibling })
+      drag.fromSelectors.set(node, selectorFor(node))
+    }
+    drag.home = drag.homes.get(drag.el)
+    drag.fromSelector = drag.fromSelectors.get(drag.el)
+    document.documentElement.classList.add('rework-dragging')
+    setStatus('Отпустите между блоками, на край другого блока или в его центр.', 'info')
+  }
+
+  function updateLayoutDrag(x, y) {
+    const slot = slotFor(drag.el, x, y)
+    drag.slot = slot
+    const many = drag.homes && drag.homes.size > 1
+    if (!many && slot && slot.parent === drag.el.parentElement && slot.axis === flowAxis(slot.parent, siblingBoxes(slot.parent, drag.el))) moveToSlot(drag.el, slot)
+    placeDropLine(drag.el, drag.slot)
+  }
+
+  function finishLayoutDrag(commit) {
+    const current = drag
+    if (!current) return
+    drag = null
+    dropLine.hidden = true
+    document.documentElement.classList.remove('rework-dragging')
+    if (!current.active) {
+      if (commit && current.drill?.isConnected) select(current.drill)
+      return
+    }
+    if (commit && current.slot) applySlot(current.el, current.slot, current)
+    else restoreHomes(current)
+    scheduleSync()
+  }
+
+  function drillTarget(selected, hit) {
+    if (!selected || !hit || hit === selected || !selected.contains(hit)) return null
+    let next = null
+    let node = hit
+    while (node && node !== selected) {
+      if (canSelect(node)) next = node
+      node = node.parentElement
+    }
+    return next
+  }
+
+  function slotFor(el, x, y) {
+    const target = dropContainer(el, x, y)
+    const home = el.parentElement
+    if (!target) return home ? slotInParent(el, home, x, y) : null
+    if (target === home) return slotInParent(el, home, x, y)
+    const edge = nearEdge(target.getBoundingClientRect(), x, y)
+    if (edge && target.parentElement && canDropIn(target.parentElement, el)) return slotAround(el, target.parentElement, target, x, y, edge)
+    if (canDropIn(target, el)) return slotInParent(el, target, x, y)
+    return home ? slotInParent(el, home, x, y) : null
+  }
+
+  function dropContainer(el, x, y) {
+    const nodes = document.elementsFromPoint(x, y)
+    for (const node of nodes) {
+      if (!(node instanceof Element) || isOwn(node) || node === el || el.contains(node)) continue
+      if (node === document.body || node === document.documentElement) continue
+      const container = acceptContainer(node, el)
+      if (container) return container
+    }
+    return null
+  }
+
+  function acceptContainer(node, el) {
+    let current = node
+    while (current && current !== document.body && current !== document.documentElement) {
+      if (current === el || el.contains(current)) return null
+      if (canDropIn(current, el)) return current
+      current = current.parentElement
+    }
+    return null
+  }
+
+  function canDropIn(parent, el) {
+    if (!(parent instanceof Element) || parent === el || el.contains(parent) || isOwn(parent)) return false
+    if (parent === document.documentElement) return false
+    const blocked = new Set(['tr', 'td', 'th', 'thead', 'tbody', 'tfoot', 'table', 'col', 'colgroup', 'option'])
+    if (blocked.has(parent.tagName.toLowerCase())) return false
+    const inline = new Set(['span', 'a', 'button', 'label', 'strong', 'em', 'b', 'i', 'small', 'code', 'time'])
+    const block = new Set(['div', 'section', 'article', 'ul', 'ol', 'li', 'table', 'form', 'header', 'footer', 'main', 'nav', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'p'])
+    if (inline.has(parent.tagName.toLowerCase()) && block.has(el.tagName.toLowerCase())) return false
+    return canShowChild(parent, el)
+  }
+
+  function nearEdge(rect, x, y) {
+    const padX = Math.min(28, rect.width * 0.3)
+    const padY = Math.min(28, rect.height * 0.3)
+    const fromLeft = x - rect.left
+    const fromRight = rect.right - x
+    const fromTop = y - rect.top
+    const fromBottom = rect.bottom - y
+    const dx = Math.min(fromLeft, fromRight)
+    const dy = Math.min(fromTop, fromBottom)
+    if (dx > padX && dy > padY) return null
+    if (dx <= dy) return fromLeft <= fromRight ? 'before-x' : 'after-x'
+    return fromTop <= fromBottom ? 'before-y' : 'after-y'
+  }
+
+  function slotAround(el, parent, anchor, x, y, edge) {
+    const axis = edge?.endsWith('x') ? 'row' : edge?.endsWith('y') ? 'column' : flowAxis(parent, siblingBoxes(parent, el))
+    const rect = anchor.getBoundingClientRect()
+    const lead = edge
+      ? edge.startsWith('before')
+      : (axis === 'row' ? x < rect.left + rect.width / 2 : y < rect.top + rect.height / 2)
+    let before = lead ? anchor : nextElement(anchor, el)
+    if (before === el) before = nextElement(el, el)
+    return { parent, before, axis }
+  }
+
+  function slotInParent(el, parent, x, y) {
+    if (!parent) return null
+    const siblings = siblingBoxes(parent, el)
+    if (!siblings.length) return { parent, before: null, axis: flowAxis(parent, siblings) }
+    const axis = flowAxis(parent, siblings)
+    let nearest = siblings[0]
+    let nearestRect = nearest.getBoundingClientRect()
+    let best = Infinity
+    for (const node of siblings) {
+      const rect = node.getBoundingClientRect()
+      const dist = (rect.left + rect.width / 2 - x) ** 2 + (rect.top + rect.height / 2 - y) ** 2
+      if (dist < best) {
+        best = dist
+        nearest = node
+        nearestRect = rect
+      }
+    }
+    const dx = x - (nearestRect.left + nearestRect.width / 2)
+    const dy = y - (nearestRect.top + nearestRect.height / 2)
+    const locked = parentDisplay(parent) === 'grid' || parent === document.body || parent === document.documentElement
+    const cross = !locked && (axis === 'column'
+      ? Math.abs(dx) > nearestRect.width * 0.28 && Math.abs(dx) > Math.abs(dy)
+      : Math.abs(dy) > nearestRect.height * 0.28 && Math.abs(dy) > Math.abs(dx))
+    const nextAxis = cross ? (axis === 'column' ? 'row' : 'column') : axis
+    const lead = nextAxis === 'row' ? dx < 0 : dy < 0
+    let before = lead ? nearest : nextElement(nearest, el)
+    if (before === el) before = nextElement(el, el)
+    return { parent, before, axis: nextAxis }
+  }
+
+  function nextElement(node, skip) {
+    let cursor = node?.nextElementSibling || null
+    while (cursor && cursor === skip) cursor = cursor.nextElementSibling
+    return cursor
+  }
+
+  function parentDisplay(parent) {
+    const session = state.sessions.get(selectorFor(parent))
+    const edited = session?.edits.display?.to
+    if (edited === 'grid' || edited === 'inline-grid') return 'grid'
+    if (edited === 'flex' || edited === 'inline-flex') return 'flex'
+    const display = getComputedStyle(parent).display
+    if (display === 'grid' || display === 'inline-grid') return 'grid'
+    if (display === 'flex' || display === 'inline-flex') return 'flex'
+    return 'flow'
+  }
+
+  function flowAxis(parent, siblings) {
+    const session = state.sessions.get(selectorFor(parent))
+    const display = parentDisplay(parent)
+    const direction = session?.edits['flex-direction']?.to || getComputedStyle(parent).flexDirection || 'row'
+    if (display === 'flex') return direction.startsWith('column') ? 'column' : 'row'
+    if (display === 'grid') return String(getComputedStyle(parent).gridAutoFlow || '').startsWith('column') ? 'column' : 'row'
+    if (siblings.length < 2) return 'column'
+    const a = siblings[0].getBoundingClientRect()
+    const b = siblings[1].getBoundingClientRect()
+    const dx = Math.abs(a.left + a.width / 2 - (b.left + b.width / 2))
+    const dy = Math.abs(a.top + a.height / 2 - (b.top + b.height / 2))
+    return dx > dy + 8 ? 'row' : 'column'
+  }
+
+  function placeDropLine(el, slot) {
+    if (!slot) {
+      dropLine.hidden = true
+      return
+    }
+    const siblings = siblingBoxes(slot.parent, el)
+    const anchor = slot.before?.isConnected ? slot.before : siblings[siblings.length - 1]
+    if (!anchor) {
+      const rect = slot.parent.getBoundingClientRect()
+      if (rect.width < 1 && rect.height < 1) {
+        dropLine.hidden = true
+        return
+      }
+      dropLine.hidden = false
+      dropLine.style.left = `${rect.left + 8}px`
+      dropLine.style.top = `${rect.top + 8}px`
+      dropLine.style.width = `${Math.max(rect.width - 16, 8)}px`
+      dropLine.style.height = '3px'
+      return
+    }
+    const rect = anchor.getBoundingClientRect()
+    const after = slot.before !== anchor
+    dropLine.hidden = false
+    if (slot.axis === 'row') {
+      const x = after ? rect.right : rect.left
+      dropLine.style.left = `${x - 2}px`
+      dropLine.style.top = `${rect.top}px`
+      dropLine.style.width = '3px'
+      dropLine.style.height = `${Math.max(rect.height, 8)}px`
+      return
+    }
+    const y = after ? rect.bottom : rect.top
+    dropLine.style.left = `${rect.left}px`
+    dropLine.style.top = `${y - 2}px`
+    dropLine.style.width = `${Math.max(rect.width, 8)}px`
+    dropLine.style.height = '3px'
+  }
+
+  function applySlot(el, slot, origin) {
+    if (origin?.homes?.size > 1) {
+      applyGroup(slot, origin)
+      return
+    }
+    if (!el?.isConnected || !slot.parent?.isConnected) return
+    const current = flowAxis(slot.parent, siblingBoxes(slot.parent, el))
+    const ref = slot.before && slot.before !== el && slot.before.parentElement === slot.parent ? slot.before : null
+    const atHome = origin?.home && el.parentNode === origin.home.parent && el.nextSibling === origin.home.next
+    if (atHome && slot.axis === current) return
+    const captured = {
+      parentSelector: selectorFor(slot.parent),
+      beforeSelector: ref ? selectorFor(ref) : '',
+    }
+    if (slot.axis !== current) arrangeParent(slot.parent, slot.axis)
+    moveToSlot(el, { parent: slot.parent, before: ref })
+    const orderChanged = !(el.parentNode === origin?.home?.parent && el.nextSibling === origin?.home?.next)
+    if (orderChanged) recordMove(el, slot.parent, el.nextElementSibling, captured, origin)
+    if (!orderChanged && slot.axis === current) return
+    persistDraft()
+    updateDock()
+    const movedParent = origin?.home?.parent && slot.parent !== origin.home.parent
+    const placed = movedParent
+      ? 'Блок перенесён в другой блок'
+      : slot.axis !== current && slot.axis === 'row'
+        ? 'Блоки стоят в ряд'
+        : slot.axis !== current
+          ? 'Блоки стоят в колонку'
+          : 'Блок переставлен'
+    setStatus(placed, 'ok')
+  }
+
+  function applyGroup(slot, origin) {
+    const parent = slot.parent
+    if (!parent?.isConnected) return
+    const members = [...origin.homes.keys()].filter((node) => node.isConnected && node !== parent && !node.contains(parent))
+    if (!members.length) return
+    members.sort((a, b) => (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1))
+    const current = flowAxis(parent, siblingBoxes(parent, members[0]))
+    const unchanged = members.every((node) => {
+      const home = origin.homes.get(node)
+      return node.parentNode === home?.parent && node.nextSibling === home?.next && node.parentElement === parent
+    })
+    if (unchanged && slot.axis === current) return
+    const ref = slot.before && !members.includes(slot.before) && slot.before.parentElement === parent ? slot.before : null
+    if (slot.axis !== current) arrangeParent(parent, slot.axis)
+    const parentSelector = selectorFor(parent)
+    let anchor = ref
+    for (const node of [...members].reverse()) {
+      const beforeNode = anchor && anchor.parentElement === parent ? anchor : null
+      const beforeSelector = beforeNode ? selectorFor(beforeNode) : ''
+      parent.insertBefore(node, beforeNode)
+      anchor = node
+      recordMove(node, parent, node.nextElementSibling, { parentSelector, beforeSelector }, {
+        home: origin.homes.get(node),
+        fromSelector: origin.fromSelectors?.get(node) || '',
+      })
+    }
+    persistDraft()
+    updateDock()
+    scheduleSync()
+    setStatus('Блоки перенесены вместе', 'ok')
+  }
+
+  function moveToSlot(el, slot) {
+    const ref = slot.before && slot.before !== el && slot.before.parentElement === slot.parent ? slot.before : null
+    const same = el.parentElement === slot.parent && (ref ? el.nextElementSibling === ref : el === slot.parent.lastElementChild)
+    if (same) return
+    slot.parent.insertBefore(el, ref)
+    scheduleSync()
+  }
+
+  function arrangeParent(parent, axis) {
+    if (parent === document.body || parent === document.documentElement) return
+    if (parentDisplay(parent) === 'grid') return
+    const session = sessionFor(parent)
+    session.scope = 'instance'
+    const display = session.edits.display?.to || getComputedStyle(parent).display
+    if (display !== 'flex' && display !== 'inline-flex') writeProp(session, 'display', 'flex', { quiet: true })
+    const direction = session.edits['flex-direction']?.to || getComputedStyle(parent).flexDirection
+    if (!String(direction).startsWith(axis)) writeProp(session, 'flex-direction', axis, { quiet: true })
+    const selected = state.sessions.get(state.selectedKey)
+    if (selected?.el === parent) renderFields(selected)
+  }
+
+  function recordMove(el, parent, before, captured, origin) {
+    if (el.hasAttribute('data-rework-add')) {
+      retargetAddition(el, parent)
+      return
+    }
+    let move = state.moves.find((item) => item.el === el)
+    if (!move) {
+      move = {
+        el,
+        home: origin?.home || { parent, next: el.nextSibling },
+        fromSelector: origin?.fromSelector || selectorFor(el),
+        element: elementAnchor(el),
+      }
+      state.moves.push(move)
+    }
+    move.parentSelector = captured.parentSelector
+    move.beforeSelector = captured.beforeSelector
+    move.parent = elementAnchor(parent)
+    move.before = before ? elementAnchor(before) : null
+    move.place = before ? 'before' : 'end'
+  }
+
+  function retargetAddition(el, parent) {
+    const item = state.additions.find((entry) => entry.id === el.getAttribute('data-rework-add'))
+    if (!item) return
+    const previous = el.previousElementSibling
+    const anchor = previous && previous !== el ? previous : parent
+    item.position = anchor === parent ? 'inside' : 'after'
+    item.anchorSelector = selectorFor(anchor)
+    item.anchor = elementAnchor(anchor)
+  }
+
+  function undoMoves() {
+    for (const move of [...state.moves].reverse()) {
+      if (!move.el?.isConnected || !move.home?.parent?.isConnected) continue
+      const next = move.home.next?.parentNode === move.home.parent ? move.home.next : null
+      move.home.parent.insertBefore(move.el, next)
+    }
+    state.moves = []
+  }
+
+  function isTyping() {
+    const node = shadow.activeElement || document.activeElement
+    if (!(node instanceof Element) || node === document.body || node === document.documentElement) return false
+    return node.tagName === 'INPUT' || node.tagName === 'TEXTAREA' || node.isContentEditable
+  }
+
+  function nudgeSelected(event) {
+    if (isTyping() || state.sending || state.inline || drag?.active) return false
+    const sessions = selectedSessions()
+    if (!sessions.length) return false
+    const step = event.shiftKey ? 8 : 1
+    const delta = { ArrowLeft: [-step, 0], ArrowRight: [step, 0], ArrowUp: [0, -step], ArrowDown: [0, step] }[event.key]
+    if (!delta) return false
+    for (const session of sessions) {
+      const parts = session.edits.transform
+        ? parseTransform(session.edits.transform.to)
+        : { x: '0', y: '0', rotate: '0', scale: '1' }
+      parts.x = String((Number.parseFloat(parts.x) || 0) + delta[0])
+      parts.y = String((Number.parseFloat(parts.y) || 0) + delta[1])
+      writeProp(session, 'transform', transformValue(parts), { solo: true, quiet: session.key !== state.selectedKey })
+    }
+    const primary = state.sessions.get(state.selectedKey)
+    if (primary) renderFields(primary)
+    updateDock()
+    kickPreview()
+    return true
   }
 
   function onClickToEdit(event) {
@@ -634,19 +1170,78 @@
     if (revert) revert.hidden = !session.contentEdits[key]
   }
 
+  function selectionElements() {
+    const elements = []
+    for (const key of state.selectedKeys) {
+      const el = state.sessions.get(key)?.el
+      if (el?.isConnected) elements.push(el)
+    }
+    return elements
+  }
+
+  function selectedElementContaining(hit) {
+    let found = null
+    for (const el of selectionElements()) {
+      if (hit === el || el.contains(hit)) {
+        if (!found || found.contains(el)) found = el
+      }
+    }
+    return found
+  }
+
+  function dragMembers(el) {
+    const all = selectionElements()
+    if (!all.includes(el) || all.length < 2) return [el]
+    return all.filter((node) => !all.some((other) => other !== node && other.contains(node)))
+  }
+
+  function restoreHomes(current) {
+    const homes = current.homes || new Map(current.el && current.home ? [[current.el, current.home]] : [])
+    for (const [node, home] of [...homes.entries()].reverse()) {
+      if (!node?.isConnected || !home?.parent?.isConnected) continue
+      const next = home.next?.parentNode === home.parent ? home.next : null
+      home.parent.insertBefore(node, next)
+    }
+  }
+
   function select(el, options = {}) {
+    if (!el) return
     if (state.inline && !options.keepInline) finishInline()
     closeAddMenu()
-    if (!options.keepInline) popover.dataset.moved = 'false'
     const session = sessionFor(el)
-    state.selectedKey = session.key
-    renderFields(session)
-    popover.hidden = false
+    if (options.toggle) {
+      const rest = state.selectedKeys.filter((key) => key !== session.key && state.sessions.get(key)?.el?.isConnected)
+      if (state.selectedKeys.includes(session.key)) {
+        state.selectedKeys = rest
+        state.selectedKey = rest.at(-1) || ''
+        if (!state.selectedKey) {
+          popover.hidden = true
+          updateDock()
+          scheduleSync()
+          return
+        }
+        renderFields(state.sessions.get(state.selectedKey))
+      } else {
+        state.selectedKeys = [...rest, session.key]
+        state.selectedKey = session.key
+        renderFields(session)
+        popover.hidden = false
+      }
+    } else {
+      state.selectedKeys = [session.key]
+      state.selectedKey = session.key
+      renderFields(session)
+      popover.hidden = false
+    }
+    if (state.selectedKeys.length > 1) {
+      for (const key of state.selectedKeys) {
+        const item = state.sessions.get(key)
+        if (item) item.scope = 'instance'
+      }
+    }
     updateDock()
     scheduleSync()
-    requestAnimationFrame(() => {
-      if (session.el?.isConnected) placePopover(session.el.getBoundingClientRect())
-    })
+    requestAnimationFrame(() => placePopover())
   }
 
   function addComponent(item) {
@@ -855,6 +1450,7 @@
   function closePopover() {
     popover.hidden = true
     state.selectedKey = ''
+    state.selectedKeys = []
     updateDock()
     scheduleSync()
   }
@@ -918,20 +1514,10 @@
     if (!(el instanceof Element) || el === document.body || el === document.documentElement) return []
     const tag = el.tagName.toLowerCase()
     const fields = []
-    const leaves = ['img', 'br', 'hr', 'input'].includes(tag) ? [] : textLeaves(el).slice(0, 4)
-    leaves.forEach((leaf, index) => {
-      const path = leafPath(el, leaf) || []
-      const value = cleanText(leaf.textContent)
-      if (!value && leaves.length > 1) return
-      const key = path.length ? `text:${path.join('.')}` : 'text'
-      fields.push({
-        key,
-        kind: 'text',
-        path,
-        label: leaves.length > 1 ? `Текст ${index + 1}` : 'Текст',
-        value,
-      })
-    })
+    const direct = directText(el)
+    if (direct) {
+      fields.push({ key: 'text', kind: 'text', path: [], label: 'Текст', value: direct })
+    }
     if (tag === 'input' || tag === 'textarea') {
       fields.push({ key: 'value', kind: 'value', label: 'Значение', value: el.value || '' })
     }
@@ -956,30 +1542,11 @@
     return fields.filter((field, index, list) => list.findIndex((item) => item.key === field.key) === index)
   }
 
-  function textLeaves(el, acc = []) {
-    const children = [...el.children]
-    const ownText = [...el.childNodes].some((node) => node.nodeType === Node.TEXT_NODE && node.textContent.trim())
-    if (!children.length || ownText) acc.push(el)
-    if (!ownText) {
-      for (const child of children) {
-        if (acc.length >= 4) break
-        textLeaves(child, acc)
-      }
-    }
-    return acc
-  }
-
-  function leafPath(root, leaf) {
-    if (root === leaf) return []
-    const path = []
-    let node = leaf
-    while (node && node !== root) {
-      const parent = node.parentElement
-      if (!parent) return null
-      path.unshift([...parent.children].indexOf(node))
-      node = parent
-    }
-    return node === root ? path : null
+  function directText(el) {
+    return cleanText([...el.childNodes]
+      .filter((node) => node.nodeType === Node.TEXT_NODE)
+      .map((node) => node.textContent)
+      .join(' '))
   }
 
   function cleanText(value) {
@@ -988,9 +1555,91 @@
 
   function snapshot(el) {
     const computed = getComputedStyle(el)
+    const specified = specifiedLengths(el)
     const values = {}
-    for (const prop of KNOWN) values[prop] = computed.getPropertyValue(prop).trim()
+    for (const prop of KNOWN) {
+      const used = computed.getPropertyValue(prop).trim()
+      values[prop] = LENGTH_PROPS.has(prop) ? (specified.get(prop) || roundPx(used)) : used
+    }
     return values
+  }
+
+  function roundPx(value) {
+    const number = Number.parseFloat(value)
+    if (!Number.isFinite(number) || !String(value).endsWith('px')) return value
+    if (Math.abs(number - Math.round(number)) < 0.05) return `${Math.round(number)}px`
+    return `${Math.round(number * 10) / 10}px`
+  }
+
+  function specifiedLengths(el) {
+    const winner = new Map()
+    const consider = (prop, value, important, score, order) => {
+      const shown = shownLength(value)
+      if (!shown || !LENGTH_PROPS.has(prop)) return
+      const previous = winner.get(prop)
+      const rank = important ? 1 : 0
+      if (!previous || rank > previous.rank || (rank === previous.rank && (score > previous.score || (score === previous.score && order >= previous.order)))) {
+        winner.set(prop, { value: shown, rank, score, order })
+      }
+    }
+    let order = 0
+    const visit = (rules) => {
+      for (const rule of rules) {
+        if (rule.type === CSSRule.MEDIA_RULE) {
+          if (rule.conditionText && window.matchMedia(rule.conditionText).matches) visit(rule.cssRules)
+          continue
+        }
+        if (rule.type === CSSRule.SUPPORTS_RULE) {
+          if (!rule.conditionText || CSS.supports(rule.conditionText)) visit(rule.cssRules)
+          continue
+        }
+        if (rule.type !== CSSRule.STYLE_RULE || !rule.selectorText) continue
+        let matched = false
+        try {
+          matched = el.matches(rule.selectorText)
+        } catch {
+          matched = false
+        }
+        if (!matched) continue
+        order += 1
+        const score = specificity(rule.selectorText)
+        for (const prop of LENGTH_PROPS) {
+          const value = rule.style.getPropertyValue(prop)
+          if (!value) continue
+          consider(prop, value, rule.style.getPropertyPriority(prop) === 'important', score, order)
+        }
+      }
+    }
+    for (const sheet of document.styleSheets) {
+      try {
+        visit(sheet.cssRules)
+      } catch {
+        continue
+      }
+    }
+    order += 1
+    for (const prop of LENGTH_PROPS) {
+      const value = el.style.getPropertyValue(prop)
+      if (!value) continue
+      consider(prop, value, el.style.getPropertyPriority(prop) === 'important', 1_000_000, order)
+    }
+    return new Map([...winner].map(([prop, item]) => [prop, item.value]))
+  }
+
+  function shownLength(value) {
+    const text = String(value || '').trim()
+    if (!text || text.startsWith('var(')) return ''
+    if (/^(auto|none|min-content|max-content|fit-content|inherit|initial|unset)$/i.test(text)) return text
+    if (/(px|em|rem|%|vh|vw|vmin|vmax|ch|ex)\b/i.test(text) || /^calc\(/i.test(text)) return text
+    return ''
+  }
+
+  function specificity(selector) {
+    const text = selector.replace(/::?[a-z-]+(\([^)]*\))?/gi, '')
+    const ids = text.match(/#[\w-]+/g)?.length || 0
+    const classes = text.match(/\.[\w-]+|\[[^\]]+\]/g)?.length || 0
+    const tags = text.match(/(^|[\s>+~])[a-z][\w-]*/gi)?.length || 0
+    return ids * 100 + classes * 10 + tags
   }
 
   function selectorFor(el) {
@@ -1124,13 +1773,16 @@
     const scopeText = scope === 'instance'
       ? (total > 1 ? `Только этот из ${total}` : 'Только этот')
       : (total > 1 ? countLabel(total) : '')
+    const many = state.selectedKeys.length
+    const title = many > 1 ? selectionTitle(many) : (session.identity.component || session.identity.tag || 'Элемент')
+    const selectorText = many > 1 ? 'Правки применятся ко всем выделенным' : session.selector
     popoverHead.replaceChildren(
       h('span', { class: 'grip', title: 'Переместить панель' }),
       h('div', { class: 'popover-copy' }, [
-        h('strong', { class: 'popover-title' }, [session.identity.component || session.identity.tag || 'Элемент']),
-        h('code', { class: 'selector', title: session.selector }, [session.selector]),
-        scopeText ? h('span', { class: 'file' }, [scopeText]) : '',
-        fileText ? h('span', { class: 'file' }, [fileText]) : '',
+        h('strong', { class: 'popover-title' }, [title]),
+        h('code', { class: 'selector', title: selectorText }, [selectorText]),
+        many > 1 ? '' : (scopeText ? h('span', { class: 'file' }, [scopeText]) : ''),
+        many > 1 ? '' : (fileText ? h('span', { class: 'file' }, [fileText]) : ''),
       ].filter(Boolean)),
       h('button', { type: 'button', class: 'close', onclick: () => closePopover() }, ['Закрыть']),
     )
@@ -1160,19 +1812,18 @@
     const extraGroup = extras.length ? group(session, 'Добавленные', extras.map((prop) => [prop, 'Своё'])) : null
 
     const scopeBar = h('div', { class: 'scope', role: 'radiogroup', 'aria-label': 'Куда применить правку' }, [
+      scopeButton(session, 'instance', 'Элемент'),
       scopeButton(session, 'component', 'Компонент'),
-      scopeButton(session, 'instance', 'Этот элемент'),
     ])
     popoverBody.replaceChildren(...[
-      actionBar(session),
       scopeBar,
       contentGroup(session),
-      layoutGroup(session),
-      group(session, 'Вид', APPEARANCE),
-      group(session, 'Заливка', FILL),
-      group(session, 'Обводка', STROKE),
+      sizeGroup(session),
+      spacingGroup(session),
       group(session, 'Текст', TEXT),
-      group(session, 'Эффекты', EFFECTS),
+      group(session, 'Цвет', FILL),
+      gridLayoutGroup(session),
+      moreGroup(session),
       extraGroup,
       h('label', { class: 'search' }, [h('span', {}, ['Поиск']), search]),
       empty,
@@ -1180,31 +1831,56 @@
     ].filter(Boolean))
   }
 
-  function actionBar(session) {
-    return h('div', { class: 'actions' }, [
-      h('button', { type: 'button', class: 'action', 'aria-label': 'Удалить', title: 'Удалить', onclick: () => deleteSelected(session) }, [icon('trash')]),
-      h('button', { type: 'button', class: 'action', 'aria-label': 'Дублировать', title: 'Дублировать', onclick: () => addElement('duplicate') }, [icon('copy')]),
+  function selectionToolbar() {
+    const add = h('button', {
+      type: 'button',
+      class: 'tool is-single',
+      'aria-expanded': 'false',
+      'aria-haspopup': 'true',
+      'aria-label': 'Добавить',
+      title: 'Добавить',
+      onclick: (event) => openCanvasPicker(event.currentTarget),
+    }, [icon('plus')])
+    return h('div', { class: 'box-toolbar' }, [
+      h('b', { class: 'drag-hint' }, [dragGrip(), 'Тяните']),
       h('button', {
         type: 'button',
-        class: 'action',
-        'aria-expanded': 'false',
-        'aria-haspopup': 'true',
-        'aria-label': 'Добавить',
-        title: 'Добавить',
-        onclick: (event) => togglePicker(event.currentTarget),
-      }, [icon('plus')]),
+        class: 'tool',
+        'aria-label': 'Удалить',
+        title: 'Удалить',
+        onclick: () => {
+          const session = state.sessions.get(state.selectedKey)
+          if (session) deleteSelected(session)
+        },
+      }, [icon('trash')]),
+      h('button', {
+        type: 'button',
+        class: 'tool is-single',
+        'aria-label': 'Дублировать',
+        title: 'Дублировать',
+        onclick: () => addElement('duplicate'),
+      }, [icon('copy')]),
+      add,
     ])
   }
 
-  function togglePicker(button) {
+  function openCanvasPicker(button) {
     const open = button.getAttribute('aria-expanded') === 'true'
-    popoverBody.querySelector('.picker')?.remove()
-    if (open) {
-      button.setAttribute('aria-expanded', 'false')
-      return
-    }
+    closeCanvasPicker()
+    if (open) return
+    const picker = componentPicker()
+    picker.classList.add('is-floating')
+    root.append(picker)
+    const rect = button.getBoundingClientRect()
+    const width = 260
+    picker.style.left = `${Math.max(8, Math.min(rect.right - width, window.innerWidth - width - 8))}px`
+    picker.style.top = `${Math.min(rect.bottom + 6, window.innerHeight - 280)}px`
     button.setAttribute('aria-expanded', 'true')
-    button.closest('.actions')?.after(componentPicker())
+  }
+
+  function closeCanvasPicker() {
+    root.querySelector('.picker.is-floating')?.remove()
+    selectedBox.querySelector('.tool[aria-expanded="true"]')?.setAttribute('aria-expanded', 'false')
   }
 
   function componentPicker() {
@@ -1260,24 +1936,32 @@
   }
 
   function deleteSelected(session) {
+    const group = state.selectedKeys.length > 1 && state.selectedKeys.includes(session?.key)
+      ? state.selectedKeys.map((key) => state.sessions.get(key)).filter(Boolean)
+      : [session]
+    let removed = 0
+    for (const item of group) removed += removeSession(item) ? 1 : 0
+    state.selectedKeys = state.selectedKeys.filter((key) => state.sessions.has(key) && !state.sessions.get(key)?.removed && state.sessions.get(key)?.el?.isConnected)
+    state.selectedKey = state.selectedKeys.at(-1) || ''
+    if (!state.selectedKey) popover.hidden = true
+    else renderFields(state.sessions.get(state.selectedKey))
+    kickPreview()
+    updateDock()
+    persistDraft()
+    scheduleSync()
+    if (removed) setStatus(removed > 1 ? 'Элементы удалены' : 'Элемент удалён', 'ok')
+    else setStatus('Этот элемент нельзя удалить', 'error')
+  }
+
+  function removeSession(session) {
     const el = session?.el
-    if (!el || el === document.body || el === document.documentElement) {
-      setStatus('Этот элемент нельзя удалить', 'error')
-      return
-    }
+    if (!el || el === document.body || el === document.documentElement) return false
     if (el.getAttribute('data-rework-add')) {
       const id = el.getAttribute('data-rework-add')
       el.remove()
       state.additions = state.additions.filter((item) => item.id !== id)
       state.sessions.delete(session.key)
-      if (state.selectedKey === session.key) {
-        state.selectedKey = ''
-        popover.hidden = true
-      }
-      updateDock()
-      persistDraft()
-      setStatus('Добавленный элемент убран', 'ok')
-      return
+      return true
     }
     session.removed = true
     session.removedPrior = {
@@ -1285,39 +1969,206 @@
       priority: el.style.getPropertyPriority('display'),
     }
     el.style.setProperty('display', 'none', 'important')
-    if (state.selectedKey === session.key) {
-      state.selectedKey = ''
-      popover.hidden = true
-    }
-    kickPreview()
-    updateDock()
-    persistDraft()
-    setStatus('Элемент удалён', 'ok')
+    return true
   }
 
-  function layoutGroup(session) {
+  function layoutGroups(session) {
+    return [sizeGroup(session), spacingGroup(session)]
+  }
+
+  function sizeGroup(session) {
     return h('section', { class: 'group' }, [
-      h('h2', { class: 'group-title' }, ['Макет']),
+      h('h2', { class: 'group-title' }, ['Размер']),
       pairRow(session, ['width', 'Ширина'], ['height', 'Высота']),
+      pairRow(session, ['min-width', 'Мин. ширина'], ['max-width', 'Макс. ширина']),
+      pairRow(session, ['min-height', 'Мин. высота'], ['max-height', 'Макс. высота']),
+    ])
+  }
+
+  function spacingGroup(session) {
+    return h('section', { class: 'group' }, [
+      h('h2', { class: 'group-title' }, ['Отступы']),
+      spacingControl(session, 'padding'),
+      spacingControl(session, 'margin'),
+    ])
+  }
+
+  function gridLayoutGroup(session) {
+    const el = session.el
+    if (!el?.isConnected) return null
+    const display = getComputedStyle(el).display
+    if (display !== 'grid' && display !== 'inline-grid') return null
+    const style = getComputedStyle(el)
+    const meta = h('span', { class: 'grid-meta' })
+    return h('section', { class: 'group' }, [
+      h('h2', { class: 'group-title' }, ['Раскладка']),
+      h('div', { class: 'panel-grid' }, [
+        trackControl(el, 'grid-template-columns', 'Колонки', trackCount(el, 'grid-template-columns', style), trackSizeValue(el, 'grid-template-columns', '1fr'), meta),
+        trackControl(el, 'grid-template-rows', 'Ряды', trackCount(el, 'grid-template-rows', style), trackSizeValue(el, 'grid-template-rows', 'auto'), meta),
+        gapControl(el, style),
+      ]),
+    ])
+  }
+
+  function moreGroup(session) {
+    const body = h('div', { class: 'more-body', hidden: true }, [
       fieldRow(session, 'display', 'Тип'),
       directionRow(session),
       alignPad(session),
       fieldRow(session, 'flex-wrap', 'Перенос'),
       fieldRow(session, 'align-content', 'Ряды'),
       fieldRow(session, 'gap', 'Интервал'),
-      pairRow(session, ['padding-top', 'Сверху'], ['padding-right', 'Справа']),
-      pairRow(session, ['padding-bottom', 'Снизу'], ['padding-left', 'Слева']),
-      pairRow(session, ['margin-top', 'Снаружи сверху'], ['margin-right', 'Снаружи справа']),
-      pairRow(session, ['margin-bottom', 'Снаружи снизу'], ['margin-left', 'Снаружи слева']),
+      fieldRow(session, 'overflow', 'Обрезка'),
+      fieldRow(session, 'object-fit', 'Вписывание'),
       fieldRow(session, 'position', 'Позиция'),
       pairRow(session, ['left', 'Слева'], ['top', 'Сверху']),
       pairRow(session, ['right', 'Справа'], ['bottom', 'Снизу']),
-      pairRow(session, ['min-width', 'Мин. ширина'], ['max-width', 'Макс. ширина']),
-      pairRow(session, ['min-height', 'Мин. высота'], ['max-height', 'Макс. высота']),
-      fieldRow(session, 'overflow', 'Обрезка'),
       fieldRow(session, 'z-index', 'Слой'),
-      fieldRow(session, 'object-fit', 'Вписывание'),
+      ...APPEARANCE.map(([prop, label]) => fieldRow(session, prop, label)),
+      ...STROKE.map(([prop, label]) => fieldRow(session, prop, label)),
+      ...EFFECTS.map(([prop, label]) => fieldRow(session, prop, label)),
     ])
+    const button = h('button', {
+      type: 'button',
+      class: 'more-toggle',
+      'aria-expanded': 'false',
+      onclick: () => {
+        body.hidden = !body.hidden
+        button.setAttribute('aria-expanded', body.hidden ? 'false' : 'true')
+      },
+    }, ['Ещё'])
+    return h('section', { class: 'group more-group' }, [button, body])
+  }
+
+  function spacingControl(session, kind) {
+    const label = kind === 'padding' ? 'Отступы' : 'Снаружи'
+    const sides = ['top', 'right', 'bottom', 'left']
+    const prop = (side) => `${kind}-${side}`
+    const read = (side) => (session.edits[prop(side)]?.to ?? session.original[prop(side)] ?? '0px').trim() || '0px'
+    const unitFor = (side) => unitFrom(session.edits[prop(side)]?.to || session.original[prop(side)] || '') || 'px'
+    let expanded = read('left') !== read('right') || read('top') !== read('bottom')
+    const controls = h('div', { class: 'spacing-controls' })
+    const more = h('button', {
+      type: 'button',
+      class: 'spacing-more',
+      title: 'По отдельности',
+      'aria-label': 'Показать стороны отдельно',
+      'aria-pressed': expanded ? 'true' : 'false',
+    }, [spacingIcon('split')])
+    const root = h('div', {
+      class: 'spacing',
+      'data-hay': kind === 'padding' ? 'padding отступы отступ' : 'margin снаружи внешние',
+    }, [
+      h('span', { class: 'field-label' }, [label]),
+      h('div', { class: 'spacing-line' }, [controls, more]),
+    ])
+    const publish = (side, raw) => {
+      writeProp(session, prop(side), withUnit(raw, `0${unitFor(side)}`, unitFor(side)))
+      root.classList.toggle('is-dirty', sides.some((item) => session.edits[prop(item)]))
+    }
+    const field = (side, icon, title) => {
+      const input = h('input', {
+        class: 'value',
+        type: 'text',
+        inputmode: 'decimal',
+        spellcheck: 'false',
+        autocomplete: 'off',
+        value: read(side),
+        'aria-label': title,
+      })
+      input.value = read(side)
+      input.addEventListener('input', () => publish(side, input.value))
+      bindStepper(input, {
+        prop: prop(side),
+        unit: () => unitFor(side),
+        commit: () => publish(side, input.value),
+      })
+      input.addEventListener('blur', () => {
+        input.value = withUnit(input.value, `0${unitFor(side)}`, unitFor(side))
+        publish(side, input.value)
+      })
+      return h('label', { class: 'spacing-field', title }, [spacingIcon(icon), input])
+    }
+    const linked = (axis, icon, title, a, b) => {
+      const input = h('input', {
+        class: 'value',
+        type: 'text',
+        inputmode: 'decimal',
+        spellcheck: 'false',
+        autocomplete: 'off',
+        value: read(a),
+        'aria-label': title,
+      })
+      input.value = read(a)
+      const apply = () => {
+        const value = withUnit(input.value, `0${unitFor(a)}`, unitFor(a))
+        writeProp(session, prop(a), value)
+        writeProp(session, prop(b), withUnit(input.value, `0${unitFor(b)}`, unitFor(b)))
+        root.classList.toggle('is-dirty', sides.some((item) => session.edits[prop(item)]))
+      }
+      input.addEventListener('input', apply)
+      bindStepper(input, {
+        prop: prop(a),
+        unit: () => unitFor(a),
+        commit: apply,
+      })
+      input.addEventListener('blur', () => {
+        input.value = withUnit(input.value, `0${unitFor(a)}`, unitFor(a))
+        apply()
+      })
+      return h('label', { class: 'spacing-field', title }, [spacingIcon(icon), input])
+    }
+    const paint = () => {
+      more.setAttribute('aria-pressed', expanded ? 'true' : 'false')
+      controls.classList.toggle('is-split', expanded)
+      controls.replaceChildren(...(expanded
+        ? [
+          field('top', 'top', 'Сверху'),
+          field('right', 'right', 'Справа'),
+          field('bottom', 'bottom', 'Снизу'),
+          field('left', 'left', 'Слева'),
+        ]
+        : [
+          linked('x', 'x', 'Слева и справа', 'left', 'right'),
+          linked('y', 'y', 'Сверху и снизу', 'top', 'bottom'),
+        ]))
+    }
+    more.addEventListener('click', () => {
+      expanded = !expanded
+      if (!expanded && (read('left') !== read('right') || read('top') !== read('bottom'))) {
+        publish('right', read('left'))
+        publish('bottom', read('top'))
+      }
+      paint()
+    })
+    paint()
+    if (sides.some((item) => session.edits[prop(item)])) root.classList.add('is-dirty')
+    return root
+  }
+
+  function spacingIcon(name) {
+    const paths = {
+      x: 'M5 3.5v9M11 3.5v9',
+      y: 'M3.5 5h9M3.5 11h9',
+      top: 'M3.5 4.5h9M6 8.5h4',
+      right: 'M11.5 3.5v9M7.5 6v4',
+      bottom: 'M3.5 11.5h9M6 7.5h4',
+      left: 'M4.5 3.5v9M8.5 6v4',
+      split: 'M4 4h2.2M4 4v2.2M12 4h-2.2M12 4v2.2M4 12h2.2M4 12v-2.2M12 12h-2.2M12 12v-2.2',
+    }
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg')
+    svg.setAttribute('viewBox', '0 0 16 16')
+    svg.setAttribute('width', '16')
+    svg.setAttribute('height', '16')
+    svg.setAttribute('aria-hidden', 'true')
+    const path = document.createElementNS('http://www.w3.org/2000/svg', 'path')
+    path.setAttribute('d', paths[name] || '')
+    path.setAttribute('fill', 'none')
+    path.setAttribute('stroke', 'currentColor')
+    path.setAttribute('stroke-width', '1.4')
+    path.setAttribute('stroke-linecap', 'round')
+    svg.append(path)
+    return svg
   }
 
   function pairRow(session, left, right) {
@@ -1687,8 +2538,8 @@
     const grid = h('div', { class: 'params' }, [
       lengthParam('Сдвиг X', parts.x, (value) => { parts.x = value; publish() }),
       lengthParam('Сдвиг Y', parts.y, (value) => { parts.y = value; publish() }),
-      plainParam('Поворот', parts.rotate, '0', (value) => { parts.rotate = value; publish() }),
-      plainParam('Масштаб', parts.scale, '1', (value) => { parts.scale = value; publish() }),
+      plainParam('Поворот', parts.rotate, '0', (value) => { parts.rotate = value; publish() }, 'rotate'),
+      plainParam('Масштаб', parts.scale, '1', (value) => { parts.scale = value; publish() }, 'scale'),
     ])
     return propertyField(session, 'transform', label, grid, true)
   }
@@ -1699,11 +2550,11 @@
     const publish = () => writeProp(session, prop, filterValue(parts))
     const grid = h('div', { class: 'params' }, [
       lengthParam('Размытие', parts.blur, (value) => { parts.blur = value; publish() }),
-      plainParam('Яркость', parts.brightness, '1', (value) => { parts.brightness = value; publish() }),
-      plainParam('Контраст', parts.contrast, '1', (value) => { parts.contrast = value; publish() }),
-      plainParam('Насыщенность', parts.saturate, '1', (value) => { parts.saturate = value; publish() }),
-      plainParam('Серый', parts.grayscale, '0', (value) => { parts.grayscale = value; publish() }),
-      plainParam('Оттенок', parts.hue, '0', (value) => { parts.hue = value; publish() }),
+      plainParam('Яркость', parts.brightness, '1', (value) => { parts.brightness = value; publish() }, 'brightness'),
+      plainParam('Контраст', parts.contrast, '1', (value) => { parts.contrast = value; publish() }, 'contrast'),
+      plainParam('Насыщенность', parts.saturate, '1', (value) => { parts.saturate = value; publish() }, 'saturate'),
+      plainParam('Серый', parts.grayscale, '0', (value) => { parts.grayscale = value; publish() }, 'grayscale'),
+      plainParam('Оттенок', parts.hue, '0', (value) => { parts.hue = value; publish() }, 'hue'),
     ])
     return propertyField(session, prop, label, grid, true)
   }
@@ -1734,14 +2585,14 @@
   }
 
   function lengthParam(label, value, onValue) {
-    return paramControl(label, bareLength(value), onValue, (raw) => withUnit(raw, '0px'))
+    return paramControl(label, withUnit(value, '0px'), onValue, (raw) => withUnit(raw, '0px'), 'length')
   }
 
-  function plainParam(label, value, fallback, onValue) {
-    return paramControl(label, value, onValue, (raw) => raw.trim() || fallback)
+  function plainParam(label, value, fallback, onValue, prop) {
+    return paramControl(label, value, onValue, (raw) => raw.trim() || fallback, prop || '')
   }
 
-  function paramControl(label, value, onValue, normalizeValue) {
+  function paramControl(label, value, onValue, normalizeValue, prop) {
     const input = h('input', {
       class: 'value',
       type: 'text',
@@ -1752,17 +2603,22 @@
     })
     const publish = () => onValue(normalizeValue(input.value))
     input.addEventListener('input', publish)
+    bindStepper(input, {
+      prop,
+      unit: () => unitFrom(normalizeValue(input.value)),
+      commit: publish,
+    })
     input.addEventListener('blur', () => {
-      input.value = bareLength(normalizeValue(input.value))
+      input.value = normalizeValue(input.value)
       publish()
     })
     return h('label', { class: 'param' }, [h('span', {}, [label]), input])
   }
 
-  function withUnit(value, fallback) {
+  function withUnit(value, fallback, unit = 'px') {
     const text = String(value ?? '').trim()
     if (!text) return fallback
-    if (/^-?\d+(?:\.\d+)?$/.test(text)) return `${text}px`
+    if (/^-?\d+(?:\.\d+)?$/.test(text)) return `${text}${unit || 'px'}`
     return text
   }
 
@@ -1932,9 +2788,22 @@
     }
     input.addEventListener('input', publish)
     input.addEventListener('change', publish)
+    if (STEPPED.has(prop)) {
+      bindStepper(input, {
+        prop,
+        unit: () => unitFrom(input.value) || unitFrom(session.edits[prop]?.to || session.original[prop] || '') || (prop === 'line-height' || prop === 'opacity' || prop === 'z-index' ? '' : 'px'),
+        commit: publish,
+      })
+    }
     input.addEventListener('blur', () => {
       publish()
-      if (session.edits[prop]?.to) input.value = session.edits[prop].to
+      const committed = session.edits[prop]?.to
+      if (committed) {
+        input.value = committed
+        return
+      }
+      const formatted = coerceLength(prop, input.value.trim(), session.original[prop] || '')
+      if (formatted && formatted !== input.value.trim()) input.value = formatted
     })
     return field
   }
@@ -1949,6 +2818,10 @@
     }
     for (const section of popoverBody.querySelectorAll('.group')) {
       section.hidden = ![...section.querySelectorAll('[data-hay]')].some((field) => !field.hidden)
+    }
+    for (const body of popoverBody.querySelectorAll('.more-body')) {
+      const hit = Boolean(needle) && [...body.querySelectorAll('[data-hay]')].some((field) => !field.hidden)
+      if (hit) body.hidden = false
     }
     empty.hidden = Boolean(popoverBody.querySelector('.group:not([hidden])'))
   }
@@ -1970,11 +2843,12 @@
   function writeProp(session, prop, value, options = {}) {
     const typed = value.trim()
     const original = session.original[prop] ?? ''
-    const preview = coerceLength(prop, typed)
+    const preview = coerceLength(prop, typed, session.edits[prop]?.to || original)
     const same = !typed || normalize(preview) === normalize(original) || normalize(typed) === normalize(original)
     if (same) {
       if (session.el?.isConnected) restoreProp(session, prop)
       delete session.edits[prop]
+      if (!options.quiet && !options.solo) fanOutProp(session, prop, value)
       if (!options.quiet) afterEdit(session, prop)
       return false
     }
@@ -1990,6 +2864,7 @@
       unchanged = normalize(computed) === normalize(original)
     }
     session.edits[prop] = { from: original, to: preview, preview, unchanged }
+    if (!options.quiet && !options.solo) fanOutProp(session, prop, value)
     if (!options.quiet) {
       afterEdit(session, prop)
       kickPreview()
@@ -1997,13 +2872,99 @@
     return unchanged
   }
 
-  function coerceLength(prop, value) {
-    if (!LENGTH_PROPS.has(prop)) return value
-    const parts = value.split(/\s+/)
-    if (!parts.length || parts.some((part) => !/^-?\d+(?:\.\d+)?(?:px|em|rem|%|vh|vw|ch|ex)?$/i.test(part) && part !== 'auto')) {
+  function selectedSessions() {
+    const sessions = []
+    for (const key of state.selectedKeys) {
+      const session = state.sessions.get(key)
+      if (session?.el?.isConnected) sessions.push(session)
+    }
+    if (!sessions.length) {
+      const primary = state.sessions.get(state.selectedKey)
+      if (primary?.el?.isConnected) sessions.push(primary)
+    }
+    return sessions
+  }
+
+  function selectionTitle(count) {
+    const mod10 = count % 10
+    const mod100 = count % 100
+    let word = 'элементов'
+    if (mod100 < 11 || mod100 > 14) {
+      if (mod10 === 1) word = 'элемент'
+      else if (mod10 >= 2 && mod10 <= 4) word = 'элемента'
+    }
+    return `${count} ${word}`
+  }
+
+  function fanOutProp(session, prop, value) {
+    const group = selectedSessions()
+    if (group.length < 2 || !group.includes(session)) return
+    for (const other of group) {
+      if (other === session) continue
+      writeProp(other, prop, value, { solo: true, quiet: true })
+    }
+  }
+
+  const STEPPED = new Set([...LENGTH_PROPS, 'line-height', 'opacity', 'z-index'])
+
+  function unitFrom(value) {
+    const token = String(value ?? '').trim().split(/\s+/)[0] || ''
+    const match = token.match(/^-?\d+(?:\.\d+)?([a-z%]*)$/i)
+    return match ? match[1] : ''
+  }
+
+  function roundStep(value, step) {
+    const digits = step < 1 ? (String(step).split('.')[1] || '').length : 0
+    const factor = 10 ** digits
+    return Math.round(value * factor) / factor
+  }
+
+  function measureStep(prop, unit, number, shift) {
+    if (prop === 'opacity') return shift ? 0.1 : 0.05
+    if (prop === 'scale' || prop === 'brightness' || prop === 'contrast' || prop === 'saturate' || prop === 'grayscale') return shift ? 0.5 : 0.1
+    if (prop === 'rotate' || prop === 'hue') return shift ? 15 : 1
+    if (prop === 'z-index') return shift ? 10 : 1
+    if (unit === 'em' || unit === 'rem' || unit === 'vh' || unit === 'vw' || unit === 'ch' || unit === 'ex') return shift ? 1 : 0.1
+    if (!unit) return shift ? 1 : 0.1
+    return shift ? 10 : 1
+  }
+
+  function stepMeasure(text, direction, shift, fallbackUnit, prop) {
+    const source = String(text ?? '').trim()
+    const tokens = source ? source.split(/\s+/) : ['0']
+    const next = tokens.map((token) => {
+      const match = token.match(/^(-?\d+(?:\.\d+)?)([a-z%]*)$/i)
+      if (!match) return null
+      const number = Number.parseFloat(match[1])
+      const unit = match[2] || fallbackUnit || ''
+      const step = measureStep(prop, unit, number, shift)
+      return `${roundStep(number + direction * step, step)}${unit}`
+    })
+    if (next.some((item) => item == null)) return ''
+    return next.join(' ')
+  }
+
+  function bindStepper(input, details) {
+    input.addEventListener('keydown', (event) => {
+      if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return
+      const next = stepMeasure(input.value, event.key === 'ArrowUp' ? 1 : -1, event.shiftKey, details.unit(), details.prop || '')
+      if (!next) return
+      event.preventDefault()
+      event.stopPropagation()
+      input.value = next
+      details.commit()
+    })
+  }
+
+  function coerceLength(prop, value, previous) {
+    if (!LENGTH_PROPS.has(prop) && prop !== 'line-height') return value
+    const preferred = unitFrom(previous)
+    const unit = preferred || (prop === 'line-height' ? '' : 'px')
+    const parts = String(value ?? '').trim().split(/\s+/).filter(Boolean)
+    if (!parts.length || parts.some((part) => !/^-?\d+(?:\.\d+)?(?:px|em|rem|%|vh|vw|ch|ex)?$/i.test(part) && part !== 'auto' && part !== 'none')) {
       return value
     }
-    return parts.map((part) => /^-?\d+(?:\.\d+)?$/.test(part) ? `${part}px` : part).join(' ')
+    return parts.map((part) => /^-?\d+(?:\.\d+)?$/.test(part) ? `${part}${unit}` : part).join(' ')
   }
 
   function canApply(prop, value) {
@@ -2668,12 +3629,16 @@
   function resetAll() {
     for (const item of state.additions) item.node?.remove()
     state.additions = []
+    undoMoves()
+    state.comment = ''
+    commentInput.value = ''
     for (const [key, session] of state.sessions) {
       if (session.el?.getAttribute?.('data-rework-add')) state.sessions.delete(key)
     }
     if (!state.sessions.has(state.selectedKey)) {
-      state.selectedKey = ''
-      popover.hidden = true
+      state.selectedKeys = state.selectedKeys.filter((key) => state.sessions.has(key))
+      state.selectedKey = state.selectedKeys.at(-1) || ''
+      if (!state.selectedKey) popover.hidden = true
     }
     for (const session of state.sessions.values()) {
       if (session.removed && session.el?.isConnected) {
@@ -2704,17 +3669,426 @@
       count += Object.keys(session.edits).length + Object.keys(session.contentEdits || {}).length
       if (session.removed) count += 1
     }
-    return count + state.additions.length
+    return count + state.additions.length + state.moves.length
+  }
+
+  function gridOption(key, label) {
+    const input = h('input', { type: 'checkbox' })
+    input.checked = Boolean(state.grid[key])
+    input.addEventListener('change', () => {
+      state.grid[key] = input.checked
+      saveGrid()
+      drawGridOverlays()
+    })
+    return h('label', { class: 'grid-option' }, [input, label])
+  }
+
+  function toggleGrid() {
+    const el = state.sessions.get(state.selectedKey)?.el
+    if (!el?.isConnected) return
+    const display = getComputedStyle(el).display
+    if (display !== 'grid' && display !== 'inline-grid') {
+      setStatus('У этого блока нет сетки', 'warn')
+      return
+    }
+    if (gridShown.has(el)) gridShown.delete(el)
+    else gridShown.add(el)
+    drawGridOverlays()
+    syncGridButton()
+  }
+
+  function scheduleGridList() {
+    if (gridPanel.hidden) return
+    window.clearTimeout(gridListTimer)
+    gridListTimer = window.setTimeout(renderGridList, 200)
+  }
+
+  function syncGridButton() {
+    const el = state.sessions.get(state.selectedKey)?.el
+    gridButton.setAttribute('aria-pressed', el && gridShown.has(el) ? 'true' : 'false')
+  }
+
+  function colorForGrid(el) {
+    if (!gridColor.has(el)) {
+      gridColor.set(el, GRID_COLORS[gridColorIndex % GRID_COLORS.length])
+      gridColorIndex += 1
+    }
+    return gridColor.get(el)
+  }
+
+  function findGrids() {
+    const found = []
+    if (!document.body) return found
+    for (const el of document.body.querySelectorAll('*')) {
+      if (found.length >= 80) break
+      if (!(el instanceof Element) || isOwn(el)) continue
+      const display = getComputedStyle(el).display
+      if (display === 'grid' || display === 'inline-grid') found.push(el)
+    }
+    return found
+  }
+
+  function renderGridList() {
+    for (const el of [...gridShown]) if (!el.isConnected) gridShown.delete(el)
+    const grids = findGrids()
+    if (!grids.length) {
+      gridList.replaceChildren(h('p', { class: 'grid-empty' }, ['На странице нет CSS grid']))
+      drawGridOverlays()
+      syncGridButton()
+      return
+    }
+    gridList.replaceChildren(...grids.map((el) => gridCard(el)))
+    drawGridOverlays()
+    syncGridButton()
+  }
+
+  function gridCard(el) {
+    const style = getComputedStyle(el)
+    const columnCount = trackCount(el, 'grid-template-columns', style)
+    const rowCount = trackCount(el, 'grid-template-rows', style)
+    const meta = h('span', { class: 'grid-meta' }, [`${columnCount} × ${rowCount}`])
+    const columns = trackControl(el, 'grid-template-columns', 'Колонки', columnCount, trackSizeValue(el, 'grid-template-columns', '1fr'), meta)
+    const rows = trackControl(el, 'grid-template-rows', 'Ряды', rowCount, trackSizeValue(el, 'grid-template-rows', 'auto'), meta)
+    const gap = gapControl(el, style)
+    return h('div', { class: 'grid-card', 'data-grid-for': selectorFor(el) }, [
+      gridRow(el, meta),
+      h('div', { class: 'grid-size' }, [columns, rows, gap]),
+    ])
+  }
+
+  function trackCount(el, prop, style) {
+    const edited = state.sessions.get(selectorFor(el))?.edits[prop]?.to || ''
+    const repeat = edited.match(/repeat\(\s*(\d+)/i)
+    if (repeat) return Number(repeat[1])
+    return parsePxList(style.getPropertyValue(prop)).length || 1
+  }
+
+  function trackSizeValue(el, prop, fallback) {
+    const edited = state.sessions.get(selectorFor(el))?.edits[prop]?.to || ''
+    const repeat = edited.match(/repeat\(\s*\d+\s*,\s*([^)]+)\)/i)
+    return repeat ? repeat[1].trim() : fallback
+  }
+
+  function trackControl(el, prop, label, count, size, meta) {
+    const countInput = h('input', {
+      class: 'value',
+      type: 'text',
+      inputmode: 'numeric',
+      spellcheck: 'false',
+      autocomplete: 'off',
+      value: String(count),
+      'aria-label': label,
+    })
+    const sizeInput = h('input', {
+      class: 'value',
+      type: 'text',
+      spellcheck: 'false',
+      autocomplete: 'off',
+      value: size,
+      'aria-label': `Размер: ${label}`,
+    })
+    const apply = () => {
+      const nextCount = clamp(Math.round(Number.parseFloat(countInput.value)) || 1, 1, 24)
+      const nextSize = cleanTrackSize(sizeInput.value, prop === 'grid-template-rows' ? 'auto' : '1fr')
+      countInput.value = String(nextCount)
+      sizeInput.value = nextSize
+      writeGrid(el, prop, `repeat(${nextCount}, ${nextSize})`)
+      const columns = trackCount(el, 'grid-template-columns', getComputedStyle(el))
+      const rows = trackCount(el, 'grid-template-rows', getComputedStyle(el))
+      meta.textContent = `${columns} × ${rows}`
+    }
+    countInput.addEventListener('change', apply)
+    sizeInput.addEventListener('change', apply)
+    bindStepper(countInput, { prop: 'z-index', unit: () => '', commit: apply })
+    return h('label', { class: 'grid-size-row' }, [
+      h('span', {}, [label]),
+      countInput,
+      sizeInput,
+    ])
+  }
+
+  function gapControl(el, style) {
+    const edited = state.sessions.get(selectorFor(el))?.edits.gap?.to
+    const current = edited || style.columnGap || style.gap || '0px'
+    const input = h('input', {
+      class: 'value',
+      type: 'text',
+      spellcheck: 'false',
+      autocomplete: 'off',
+      value: String(current).split(' ')[0],
+      'aria-label': 'Интервал',
+    })
+    const apply = () => {
+      const next = cleanTrackSize(input.value, '0px')
+      input.value = next
+      writeGrid(el, 'gap', next)
+    }
+    input.addEventListener('change', apply)
+    bindStepper(input, {
+      prop: 'gap',
+      unit: () => unitFrom(input.value) || 'px',
+      commit: apply,
+    })
+    return h('label', { class: 'grid-size-row is-gap' }, [h('span', {}, ['Интервал']), input])
+  }
+
+  function cleanTrackSize(value, fallback) {
+    const text = String(value ?? '').trim()
+    if (!text) return fallback
+    if (/^-?\d+(?:\.\d+)?$/.test(text)) return `${text}px`
+    return text
+  }
+
+  function writeGrid(el, prop, value) {
+    const session = sessionFor(el)
+    if (!(prop in session.original) && el.isConnected) {
+      session.original[prop] = getComputedStyle(el).getPropertyValue(prop).trim()
+    }
+    session.scope = 'instance'
+    writeProp(session, prop, value, { solo: true })
+    if (!gridShown.has(el)) gridShown.add(el)
+    const row = gridList.querySelector(`[data-grid-for="${CSS.escape(selectorFor(el))}"] input[type="checkbox"]`)
+    if (row) row.checked = true
+    drawGridOverlays()
+    updateDock()
+  }
+
+  function gridRow(el, meta) {
+    const color = colorForGrid(el)
+    const box = h('input', { type: 'checkbox', 'aria-label': `Показать сетку ${describe(el)}` })
+    box.checked = gridShown.has(el)
+    box.addEventListener('change', () => {
+      if (box.checked) gridShown.add(el)
+      else gridShown.delete(el)
+      drawGridOverlays()
+      syncGridButton()
+    })
+    const name = h('button', {
+      type: 'button',
+      class: 'grid-name',
+      title: describe(el),
+      onclick: () => {
+        el.scrollIntoView({ block: 'center', inline: 'nearest' })
+        if (!gridShown.has(el)) {
+          gridShown.add(el)
+          box.checked = true
+          drawGridOverlays()
+          syncGridButton()
+        }
+      },
+    }, [describe(el)])
+    const swatch = h('i', { class: 'grid-swatch' })
+    swatch.style.background = color
+    return h('div', { class: 'grid-row' }, [
+      box,
+      swatch,
+      name,
+      meta,
+    ])
+  }
+
+  function drawGridOverlays() {
+    gridOverlay.replaceChildren()
+    const active = [...gridShown].filter((el) => el.isConnected)
+    gridOverlay.hidden = active.length === 0
+    for (const el of active) {
+      const style = getComputedStyle(el)
+      if (style.display !== 'grid' && style.display !== 'inline-grid') continue
+      const layer = gridLayer(el, style)
+      if (layer) gridOverlay.append(layer)
+    }
+  }
+
+  function gridLayer(el, style) {
+    const box = contentBox(el, style)
+    if (box.width < 1 || box.height < 1) return null
+    const color = colorForGrid(el)
+    const columns = parsePxList(style.gridTemplateColumns)
+    const rows = parsePxList(style.gridTemplateRows)
+    if (!columns.length) columns.push(box.width)
+    if (!rows.length) rows.push(box.height)
+    const x = axisLines(columns, parseFloat(style.columnGap) || 0, box.width, style.justifyContent)
+    const y = axisLines(rows, parseFloat(style.rowGap) || 0, box.height, style.alignContent)
+    const layer = h('div', { class: 'grid-layer' })
+    const bounds = h('i', { class: 'grid-bounds' })
+    placeRect(bounds, box.left, box.top, box.width, box.height)
+    bounds.style.borderColor = color
+    layer.append(bounds)
+    for (const gap of x.gaps) {
+      const mark = h('i', { class: 'grid-gap' })
+      placeRect(mark, box.left + gap.start, box.top, gap.size, box.height)
+      mark.style.background = hexToRgba(color, 0.16)
+      layer.append(mark)
+    }
+    for (const gap of y.gaps) {
+      const mark = h('i', { class: 'grid-gap' })
+      placeRect(mark, box.left, box.top + gap.start, box.width, gap.size)
+      mark.style.background = hexToRgba(color, 0.16)
+      layer.append(mark)
+    }
+    x.lines.forEach((line, index) => {
+      const node = h('i', { class: 'grid-line vertical' })
+      placeRect(node, box.left + line, box.top, 1, box.height)
+      node.style.background = color
+      layer.append(node)
+      if (state.grid.numbers) layer.append(gridBadge(`${box.left + line}px`, `${box.top}px`, String(index + 1), color, 'grid-index top'))
+    })
+    y.lines.forEach((line, index) => {
+      const node = h('i', { class: 'grid-line horizontal' })
+      placeRect(node, box.left, box.top + line, box.width, 1)
+      node.style.background = color
+      layer.append(node)
+      if (state.grid.numbers) layer.append(gridBadge(`${box.left}px`, `${box.top + line}px`, String(index + 1), color, 'grid-index left'))
+    })
+    if (state.grid.sizes) {
+      x.sizes.forEach((size, index) => {
+        if (size < 20) return
+        layer.append(gridBadge(`${box.left + x.lines[index] + size / 2}px`, `${box.top + 8}px`, `${Math.round(size)}`, color, 'grid-track'))
+      })
+      y.sizes.forEach((size, index) => {
+        if (size < 16) return
+        layer.append(gridBadge(`${box.left + 8}px`, `${box.top + y.lines[index] + size / 2}px`, `${Math.round(size)}`, color, 'grid-track'))
+      })
+    }
+    if (state.grid.areas) {
+      for (const area of parseAreas(style.gridTemplateAreas)) {
+        const left = x.lines[area.col]
+        const top = y.lines[area.row]
+        const right = x.lines[area.colEnd] + x.sizes[area.colEnd]
+        const bottom = y.lines[area.rowEnd] + y.sizes[area.rowEnd]
+        if (![left, top, right, bottom].every(Number.isFinite)) continue
+        layer.append(gridBadge(`${box.left + (left + right) / 2}px`, `${box.top + (top + bottom) / 2}px`, area.name, color, 'grid-area'))
+      }
+    }
+    return layer
+  }
+
+  function gridBadge(left, top, text, color, className) {
+    const badge = h('b', { class: className }, [text])
+    badge.style.left = left
+    badge.style.top = top
+    badge.style.background = className.includes('grid-track') ? '#fff' : color
+    badge.style.color = className.includes('grid-track') ? color : '#fff'
+    if (className.includes('grid-track') || className.includes('grid-area')) badge.style.borderColor = color
+    return badge
+  }
+
+  function placeRect(node, left, top, width, height) {
+    node.style.left = `${left}px`
+    node.style.top = `${top}px`
+    node.style.width = `${width}px`
+    node.style.height = `${height}px`
+  }
+
+  function contentBox(el, style) {
+    const rect = el.getBoundingClientRect()
+    const left = rect.left + (Number.parseFloat(style.borderLeftWidth) || 0) + (Number.parseFloat(style.paddingLeft) || 0)
+    const top = rect.top + (Number.parseFloat(style.borderTopWidth) || 0) + (Number.parseFloat(style.paddingTop) || 0)
+    const right = rect.right - (Number.parseFloat(style.borderRightWidth) || 0) - (Number.parseFloat(style.paddingRight) || 0)
+    const bottom = rect.bottom - (Number.parseFloat(style.borderBottomWidth) || 0) - (Number.parseFloat(style.paddingBottom) || 0)
+    return { left, top, width: Math.max(0, right - left), height: Math.max(0, bottom - top) }
+  }
+
+  function parsePxList(value) {
+    if (!value || value === 'none') return []
+    return [...String(value).matchAll(/[\d.]+px/g)].map((item) => Number.parseFloat(item[0]))
+  }
+
+  function axisLines(tracks, gap, size, align) {
+    const used = tracks.reduce((sum, track) => sum + track, 0) + gap * Math.max(0, tracks.length - 1)
+    const free = size - used
+    let offset = 0
+    let between = gap
+    const mode = align === 'normal' || align === 'stretch' ? 'start' : align
+    if (free > 1 && mode === 'center') offset = free / 2
+    else if (free > 1 && (mode === 'end' || mode === 'flex-end' || mode === 'right')) offset = free
+    else if (free > 1 && tracks.length > 1 && (mode === 'space-between' || mode === 'space-around' || mode === 'space-evenly')) {
+      const spaces = mode === 'space-between' ? tracks.length - 1 : mode === 'space-evenly' ? tracks.length + 1 : tracks.length
+      const share = free / spaces
+      between = gap + share
+      if (mode === 'space-evenly') offset = share
+      if (mode === 'space-around') offset = share / 2
+    }
+    const lines = [offset]
+    const gaps = []
+    let cursor = offset
+    tracks.forEach((track, index) => {
+      cursor += track
+      if (index < tracks.length - 1 && between > 0.5) {
+        gaps.push({ start: cursor, size: between })
+        cursor += between
+      }
+      lines.push(cursor)
+    })
+    return { lines, gaps, sizes: tracks }
+  }
+
+  function parseAreas(value) {
+    if (!value || value === 'none') return []
+    const rows = [...String(value).matchAll(/"([^"]*)"/g)].map((item) => item[1].trim().split(/\s+/).filter(Boolean))
+    const seen = new Map()
+    rows.forEach((row, rowIndex) => {
+      row.forEach((name, colIndex) => {
+        if (!name || name === '.') return
+        const area = seen.get(name) || { name, row: rowIndex, col: colIndex, rowEnd: rowIndex, colEnd: colIndex }
+        area.rowEnd = rowIndex
+        area.colEnd = colIndex
+        seen.set(name, area)
+      })
+    })
+    return [...seen.values()]
+  }
+
+  function saveGrid() {
+    chrome.storage.local.set({
+      pageGrid: {
+        numbers: state.grid.numbers,
+        sizes: state.grid.sizes,
+        areas: state.grid.areas,
+      },
+    }).catch(() => {})
+  }
+
+  function applyStoredGrid(saved) {
+    if (!saved || typeof saved !== 'object') return
+    for (const key of ['numbers', 'sizes', 'areas']) {
+      if (typeof saved[key] === 'boolean') state.grid[key] = saved[key]
+    }
+    for (const input of gridPanel.querySelectorAll('.grid-option input')) {
+      const label = input.parentElement?.textContent || ''
+      if (label.startsWith('Номера')) input.checked = state.grid.numbers
+      if (label.startsWith('Размеры')) input.checked = state.grid.sizes
+      if (label.startsWith('Имена')) input.checked = state.grid.areas
+    }
+  }
+
+  function placeGridPanel() {
+    if (gridPanel.hidden || gridPanel.dataset.moved === 'true') return
+    gridPanel.style.right = 'auto'
+    gridPanel.style.top = 'auto'
+    gridPanel.style.left = '8px'
+    gridPanel.style.bottom = '72px'
+  }
+
+  function hexToRgba(hex, alpha) {
+    const match = String(hex).match(/^#([0-9a-f]{6})$/i)
+    if (!match) return `rgba(255, 59, 107, ${alpha})`
+    const value = Number.parseInt(match[1], 16)
+    return `rgba(${(value >> 16) & 255}, ${(value >> 8) & 255}, ${value & 255}, ${alpha})`
   }
 
   function updateDock() {
     const count = changeCount()
+    const hasComment = Boolean(state.comment.trim())
     const selected = state.sessions.get(state.selectedKey)
-    if (selected?.el?.isConnected) targetName.textContent = describe(selected.el)
+    const selectedCount = selectionElements().length
+    if (selectedCount > 1) targetName.textContent = selectionTitle(selectedCount)
+    else if (selected?.el?.isConnected) targetName.textContent = describe(selected.el)
     else if (selected) targetName.textContent = selected.selector
     else targetName.textContent = count > 0 ? 'Есть правки' : 'Ткните в элемент'
-    reworkButton.hidden = count === 0
-    resetButton.hidden = count === 0
+    reworkButton.hidden = count === 0 && !hasComment
+    resetButton.hidden = count === 0 && !hasComment
+    countNode.hidden = count === 0
     countNode.textContent = String(count)
     reworkButton.setAttribute('aria-label', `Rework, ${count}`)
     reworkButton.setAttribute('aria-busy', state.sending ? 'true' : 'false')
@@ -2731,6 +4105,22 @@
     statusLine.title = text
     statusLine.className = kind ? `status ${kind}` : 'status'
     statusLine.hidden = !text
+  }
+
+  function selectionFocus() {
+    const session = state.sessions.get(state.selectedKey)
+    if (!session) return null
+    const identity = session.identity || {}
+    return {
+      selector: session.selector,
+      tag: identity.tag || '',
+      id: identity.id || '',
+      classes: identity.classes || [],
+      text: identity.text || '',
+      component: identity.component || '',
+      framework: identity.framework || [],
+      scope: session.scope === 'instance' ? 'instance' : 'component',
+    }
   }
 
   function collectChanges() {
@@ -2767,12 +4157,26 @@
     return changes
   }
 
+  function collectMoves() {
+    return state.moves.map((move) => ({
+      fromSelector: move.fromSelector,
+      parentSelector: move.parentSelector,
+      beforeSelector: move.beforeSelector || '',
+      place: move.place === 'before' ? 'before' : 'end',
+      element: move.element,
+      parent: move.parent,
+      before: move.before,
+    }))
+  }
+
   function persistDraft() {
     window.clearTimeout(persistTimer)
     persistTimer = window.setTimeout(() => {
       const changes = collectChanges()
       const additions = collectAdditions()
-      const draft = changes.length || additions.length ? { version: 2, changes, additions } : null
+      const moves = collectMoves()
+      const comment = state.comment.trim()
+      const draft = changes.length || additions.length || moves.length || comment ? { version: 2, changes, additions, moves, comment } : null
       chrome.runtime.sendMessage({ type: 'rework:draft', draft }).catch(() => {})
     }, 250)
   }
@@ -2785,9 +4189,14 @@
       return
     }
     const draft = response?.draft
+    if (draft && !Array.isArray(draft) && typeof draft.comment === 'string' && !state.comment) {
+      state.comment = draft.comment
+      commentInput.value = draft.comment
+    }
     const changes = Array.isArray(draft) ? draft : draft?.changes
     const additions = Array.isArray(draft?.additions) ? draft.additions : []
-    if (!Array.isArray(changes) && !additions.length) return
+    const moves = Array.isArray(draft?.moves) ? draft.moves : []
+    if (!Array.isArray(changes) && !additions.length && !moves.length) return
     for (const item of additions) {
       const key = `add:${item?.id || ''}`
       if (!item?.id || restored.has(key)) continue
@@ -2795,6 +4204,7 @@
       restored.add(key)
     }
     if (!Array.isArray(changes)) {
+      restoreMoveList(moves)
       updateDock()
       kickPreview()
       return
@@ -2837,8 +4247,36 @@
       }
       restored.add(change.selector)
     }
+    restoreMoveList(moves)
     updateDock()
     kickPreview()
+  }
+
+  function restoreMoveList(moves) {
+    for (const item of moves) {
+      const key = `move:${item?.fromSelector || ''}:${item?.beforeSelector || ''}:${item?.place || ''}`
+      if (!item?.fromSelector || !item.parentSelector || restored.has(key)) continue
+      const el = queryAnchor(item.fromSelector)
+      const parent = queryAnchor(item.parentSelector)
+      if (!el || !parent || el === parent) continue
+      if (el.parentElement !== parent && parent.contains(el)) continue
+      const before = item.place === 'before' ? queryAnchor(item.beforeSelector) : null
+      if (item.place === 'before' && (!before || before.parentElement !== parent || before === el)) continue
+      const home = { parent: el.parentElement, next: el.nextSibling }
+      parent.insertBefore(el, before)
+      state.moves.push({
+        el,
+        home,
+        fromSelector: item.fromSelector,
+        parentSelector: item.parentSelector,
+        beforeSelector: item.beforeSelector || '',
+        place: item.place === 'before' ? 'before' : 'end',
+        element: item.element,
+        parent: item.parent,
+        before: item.before || null,
+      })
+      restored.add(key)
+    }
   }
 
   function headlessSession(change) {
@@ -2877,7 +4315,9 @@
     if (state.sending) return
     const changes = collectChanges()
     const additions = collectAdditions()
-    if (!changes.length && !additions.length) return
+    const moves = collectMoves()
+    const comment = state.comment.trim()
+    if (!changes.length && !additions.length && !moves.length && !comment) return
     const projectPath = projectInput.value.trim()
     if (!projectPath) {
       if (settings.hidden) toggleSettings()
@@ -2887,7 +4327,9 @@
     }
     saveSettings()
     state.sending = true
+    state.waitEls = waitTargets()
     updateDock()
+    scheduleSync()
     setStatus('Отправляю правки…', 'info')
     try {
       const response = await api('/rework', {
@@ -2900,6 +4342,9 @@
           colorScheme: window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light',
           changes,
           additions,
+          moves,
+          comment,
+          focus: selectionFocus(),
         },
       })
       if (!response.body?.jobId) throw new Error(response.body?.error || 'Мост не принял запрос')
@@ -2918,7 +4363,9 @@
       setStatus(error instanceof Error ? error.message : 'Не удалось отправить', 'error')
     } finally {
       state.sending = false
+      state.waitEls = []
       updateDock()
+      scheduleSync()
     }
   }
 
@@ -2964,6 +4411,9 @@
       }
     }
     state.additions = []
+    state.moves = []
+    state.comment = ''
+    commentInput.value = ''
     const selected = state.sessions.get(state.selectedKey)
     if (selected) renderFields(selected)
     chrome.runtime.sendMessage({ type: 'rework:draft', draft: null }).catch(() => {})
@@ -3028,7 +4478,85 @@
     const selected = state.sessions.get(state.selectedKey)
     const selectedEl = selected?.el?.isConnected ? selected.el : null
     placeBox(selectedBox, selectedEl)
-    if (!popover.hidden && selectedEl) placePopover(selectedEl.getBoundingClientRect())
+    syncSelectionBoxes(selectionElements().filter((el) => el !== selectedEl))
+    syncWait()
+    if (!popover.hidden) placePopover()
+    if (gridShown.size) drawGridOverlays()
+  }
+
+  function syncSelectionBoxes(elements) {
+    const boxes = [...selectLayer.children]
+    while (boxes.length < elements.length) {
+      const node = box('selected')
+      const label = node.querySelector(':scope > span')
+      if (label) label.hidden = true
+      selectLayer.append(node)
+      boxes.push(node)
+    }
+    while (boxes.length > elements.length) boxes.pop().remove()
+    elements.forEach((el, index) => {
+      placeBox(boxes[index], el)
+      const hint = boxes[index].querySelector('.drag-hint')
+      if (hint) hint.hidden = true
+    })
+  }
+
+  function waitTargets() {
+    const nodes = []
+    const seen = new Set()
+    const add = (el) => {
+      if (!(el instanceof Element) || !el.isConnected || seen.has(el) || el === host || host.contains(el)) return
+      seen.add(el)
+      nodes.push(el)
+    }
+    for (const session of state.sessions.values()) {
+      const hasEdits = Object.keys(session.edits).length || Object.keys(session.contentEdits || {}).length || session.removed
+      if (!hasEdits) continue
+      const list = session.scope === 'instance' || session.removed
+        ? [connectedElement(session)]
+        : targetsFor(session, false)
+      for (const el of list) add(el)
+    }
+    for (const item of state.additions) add(item.node)
+    for (const move of state.moves) add(move.el)
+    if (!nodes.length) {
+      const selected = state.sessions.get(state.selectedKey)
+      if (selected) add(connectedElement(selected))
+    }
+    return nodes
+  }
+
+  function syncWait() {
+    const targets = state.waitEls
+    const boxes = [...waitLayer.children]
+    while (boxes.length < targets.length) {
+      const node = h('div', { class: 'wait', hidden: true }, [
+        h('b', {}, [h('i'), h('span', {}, ['Ждём ответ'])]),
+      ])
+      waitLayer.append(node)
+      boxes.push(node)
+    }
+    while (boxes.length > targets.length) boxes.pop().remove()
+    targets.forEach((el, index) => placeWait(boxes[index], el))
+  }
+
+  function placeWait(node, el) {
+    if (!el?.isConnected) {
+      node.hidden = true
+      return
+    }
+    const rect = el.getBoundingClientRect()
+    if (rect.width < 1 && rect.height < 1) {
+      node.hidden = true
+      return
+    }
+    node.hidden = false
+    node.style.left = `${rect.left}px`
+    node.style.top = `${rect.top}px`
+    node.style.width = `${rect.width}px`
+    node.style.height = `${rect.height}px`
+    const label = node.querySelector('b span')
+    if (label) label.hidden = rect.width < 132 || rect.height < 36
   }
 
   function placeBox(node, el) {
@@ -3046,30 +4574,160 @@
     node.style.top = `${rect.top}px`
     node.style.width = `${rect.width}px`
     node.style.height = `${rect.height}px`
-    const label = node.querySelector('span')
-    label.textContent = describe(el)
-    label.style.top = rect.top < 26 ? '2px' : '-22px'
+    const label = node.querySelector(':scope > span')
+    if (label) {
+      label.textContent = describe(el)
+      label.style.top = rect.top < 26 ? '2px' : '-22px'
+    }
+    const hint = node.querySelector('.drag-hint')
+    const toolbar = node.querySelector('.box-toolbar')
+    if (toolbar) {
+      toolbar.classList.toggle('is-many', state.selectedKeys.length > 1)
+      const grip = toolbar.querySelector('.drag-hint')
+      if (grip) grip.hidden = !canDrag(el)
+      toolbar.style.top = rect.top < 36 ? '4px' : '-34px'
+    } else if (hint) {
+      hint.hidden = !canDrag(el)
+      hint.style.top = rect.top < 30 ? '4px' : '-26px'
+      hint.style.bottom = 'auto'
+    }
   }
 
-  function placePopover(rect) {
-    if (popover.dataset.moved === 'true' || !rect) return
-    const width = 320
-    const gap = 12
-    const margin = 12
-    let left = rect.right + gap
-    if (left + width > window.innerWidth - margin) left = rect.left - width - gap
-    if (left < margin) left = margin
-    const maxHeight = Math.max(220, window.innerHeight - margin * 2)
-    popover.style.right = 'auto'
+  function startResize(event, name) {
+    if (event.button !== 0 || state.sending) return
+    const sessions = selectedSessions()
+    if (!sessions.length) return
+    event.preventDefault()
+    event.stopPropagation()
+    const east = name === 'e' || name === 'ne' || name === 'se'
+    const west = name === 'w' || name === 'nw' || name === 'sw'
+    const south = name === 's' || name === 'se' || name === 'sw'
+    const north = name === 'n' || name === 'ne' || name === 'nw'
+    const cursor = east || west ? (north || south ? (name === 'ne' || name === 'sw' ? 'nesw' : 'nwse') : 'ew') : 'ns'
+    const starts = new Map()
+    for (const session of sessions) {
+      const rect = session.el.getBoundingClientRect()
+      const style = getComputedStyle(session.el)
+      const chromeX = style.boxSizing === 'border-box' ? 0 : parsed(style.paddingLeft) + parsed(style.paddingRight) + parsed(style.borderLeftWidth) + parsed(style.borderRightWidth)
+      const chromeY = style.boxSizing === 'border-box' ? 0 : parsed(style.paddingTop) + parsed(style.paddingBottom) + parsed(style.borderTopWidth) + parsed(style.borderBottomWidth)
+      starts.set(session, {
+        w: Math.max(0, rect.width - chromeX),
+        h: Math.max(0, rect.height - chromeY),
+        ml: parsed(style.marginLeft),
+        mt: parsed(style.marginTop),
+      })
+    }
+    const startX = event.clientX
+    const startY = event.clientY
+    document.documentElement.classList.add('rework-resizing', `rework-resize-${cursor}`)
+    const move = (ev) => {
+      const dx = ev.clientX - startX
+      const dy = ev.clientY - startY
+      let dw = east ? dx : west ? -dx : 0
+      let dh = south ? dy : north ? -dy : 0
+      const primary = state.sessions.get(state.selectedKey)
+      const base = starts.get(primary) || starts.values().next().value
+      if (ev.shiftKey && (east || west) && (north || south) && base?.h) {
+        const aspect = base.w / base.h
+        if (Math.abs(dw) >= Math.abs(dh * aspect)) dh = dw / aspect
+        else dw = dh * aspect
+      }
+      for (const [session, start] of starts) {
+        if (east || west) {
+          const next = Math.max(8, Math.round(start.w + dw))
+          writeProp(session, 'width', `${next}px`, { solo: true, quiet: true })
+          if (west) writeProp(session, 'margin-left', `${Math.round(start.ml - (next - start.w))}px`, { solo: true, quiet: true })
+        }
+        if (north || south) {
+          const next = Math.max(8, Math.round(start.h + dh))
+          writeProp(session, 'height', `${next}px`, { solo: true, quiet: true })
+          if (north) writeProp(session, 'margin-top', `${Math.round(start.mt - (next - start.h))}px`, { solo: true, quiet: true })
+        }
+      }
+      scheduleSync()
+    }
+    const up = () => {
+      document.documentElement.classList.remove('rework-resizing', 'rework-resize-ew', 'rework-resize-ns', 'rework-resize-nwse', 'rework-resize-nesw')
+      window.removeEventListener('pointermove', move, true)
+      window.removeEventListener('pointerup', up, true)
+      const primary = state.sessions.get(state.selectedKey)
+      if (primary) renderFields(primary)
+      updateDock()
+      kickPreview()
+      persistDraft()
+    }
+    window.addEventListener('pointermove', move, true)
+    window.addEventListener('pointerup', up, true)
+  }
+
+  function parsed(value) {
+    const number = Number.parseFloat(value)
+    return Number.isFinite(number) ? number : 0
+  }
+
+  function placePopover() {
+    if (popover.dataset.moved === 'true') return
+    const margin = 8
+    popover.style.left = 'auto'
+    popover.style.right = `${margin}px`
     popover.style.bottom = 'auto'
-    popover.style.width = `${width}px`
-    popover.style.maxHeight = `${maxHeight}px`
+    popover.style.top = `${margin}px`
+    popover.style.maxHeight = `${Math.max(220, window.innerHeight - margin * 2)}px`
+    if (popover.dataset.sized === 'true') return
+    popover.style.width = '320px'
     popover.style.height = 'auto'
-    const height = Math.min(popover.offsetHeight || 480, maxHeight)
-    let top = rect.top
-    if (top + height > window.innerHeight - margin) top = Math.max(margin, window.innerHeight - margin - height)
-    popover.style.left = `${left}px`
-    popover.style.top = `${top}px`
+  }
+
+  function enableResize(panel) {
+    for (const name of ['n', 's', 'e', 'w', 'ne', 'nw', 'se', 'sw']) {
+      const handle = h('i', { class: `panel-resize ${name}`, title: 'Изменить размер' })
+      handle.addEventListener('pointerdown', (event) => startPanelResize(event, panel, name))
+      panel.append(handle)
+    }
+  }
+
+  function startPanelResize(event, panel, name) {
+    if (event.button !== 0) return
+    event.preventDefault()
+    event.stopPropagation()
+    const rect = panel.getBoundingClientRect()
+    const startX = event.clientX
+    const startY = event.clientY
+    panel.dataset.moved = 'true'
+    panel.dataset.sized = 'true'
+    panel.style.right = 'auto'
+    panel.style.bottom = 'auto'
+    panel.style.left = `${rect.left}px`
+    panel.style.top = `${rect.top}px`
+    panel.style.width = `${rect.width}px`
+    panel.style.height = `${rect.height}px`
+    const move = (ev) => {
+      const dx = ev.clientX - startX
+      const dy = ev.clientY - startY
+      let width = rect.width
+      let height = rect.height
+      if (name.includes('e')) width = rect.width + dx
+      if (name.includes('w')) width = rect.width - dx
+      if (name.includes('s')) height = rect.height + dy
+      if (name.includes('n')) height = rect.height - dy
+      width = clamp(width, 280, window.innerWidth - 16)
+      height = clamp(height, 240, window.innerHeight - 16)
+      let left = name.includes('w') ? rect.right - width : rect.left
+      let top = name.includes('n') ? rect.bottom - height : rect.top
+      left = clamp(left, 8, Math.max(8, window.innerWidth - width - 8))
+      top = clamp(top, 8, Math.max(8, window.innerHeight - height - 8))
+      panel.style.left = `${left}px`
+      panel.style.top = `${top}px`
+      panel.style.width = `${width}px`
+      panel.style.height = `${height}px`
+    }
+    const up = () => {
+      window.removeEventListener('pointermove', move, true)
+      window.removeEventListener('pointerup', up, true)
+      savePanelPositions()
+    }
+    window.addEventListener('pointermove', move, true)
+    window.addEventListener('pointerup', up, true)
   }
 
   function enableDrag(panel, name, handles) {
@@ -3094,6 +4752,7 @@
         panel.style.width = `${rect.width}px`
         panel.style.height = `${rect.height}px`
       }
+      if (panel === popover) panel.dataset.sized = 'true'
       panel.classList.add('is-dragging')
       const move = (ev) => {
         const left = clamp(originLeft + ev.clientX - startX, 8, Math.max(8, window.innerWidth - panel.offsetWidth - 8))
@@ -3128,7 +4787,14 @@
   }
 
   function clampMovedPanels() {
-    for (const panel of [popover, settings, dock, addMenu]) {
+    for (const panel of [popover, settings, dock, addMenu, gridPanel]) {
+      if (panel.hidden) continue
+      if (panel.dataset.sized === 'true') {
+        const width = clamp(panel.offsetWidth, 280, Math.max(280, window.innerWidth - 16))
+        const height = clamp(panel.offsetHeight, 240, Math.max(240, window.innerHeight - 16))
+        panel.style.width = `${width}px`
+        if (panel === popover) panel.style.height = `${height}px`
+      }
       if (panel.dataset.moved !== 'true') continue
       const left = clamp(panel.getBoundingClientRect().left, 8, Math.max(8, window.innerWidth - panel.offsetWidth - 8))
       const top = clamp(panel.getBoundingClientRect().top, 8, Math.max(8, window.innerHeight - Math.min(panel.offsetHeight, window.innerHeight - 16) - 8))
@@ -3139,10 +4805,19 @@
 
   function applyPanelPositions(saved) {
     const positions = saved && typeof saved === 'object' ? saved : {}
-    const panels = { popover, settings, dock, add: addMenu }
+    const panels = { popover, settings, dock, add: addMenu, grid: gridPanel }
     for (const [name, panel] of Object.entries(panels)) {
       const pos = positions[name]
-      if (!pos || !Number.isFinite(pos.left) || !Number.isFinite(pos.top)) continue
+      if (!pos) continue
+      if (Number.isFinite(pos.width) && pos.width >= 280) {
+        panel.style.width = `${pos.width}px`
+        panel.dataset.sized = 'true'
+      }
+      if (name === 'popover' && Number.isFinite(pos.height) && pos.height >= 240) {
+        panel.style.height = `${pos.height}px`
+        panel.dataset.sized = 'true'
+      }
+      if (!Number.isFinite(pos.left) || !Number.isFinite(pos.top)) continue
       panel.dataset.moved = 'true'
       panel.style.right = 'auto'
       panel.style.bottom = 'auto'
@@ -3154,12 +4829,14 @@
 
   function savePanelPositions() {
     const positions = {}
-    const panels = { popover, settings, dock, add: addMenu }
+    const panels = { popover, settings, dock, add: addMenu, grid: gridPanel }
     for (const [name, panel] of Object.entries(panels)) {
-      if (panel.dataset.moved !== 'true') continue
+      if (panel.dataset.moved !== 'true' && panel.dataset.sized !== 'true') continue
       positions[name] = {
         left: Number.parseFloat(panel.style.left),
         top: Number.parseFloat(panel.style.top),
+        width: panel.dataset.sized === 'true' ? panel.offsetWidth : undefined,
+        height: panel === popover && panel.dataset.sized === 'true' ? panel.offsetHeight : undefined,
       }
     }
     chrome.storage.local.set({ panelPositions: positions }).catch(() => {})
@@ -3177,7 +4854,27 @@
   }
 
   function box(kind) {
-    return h('div', { class: `box ${kind}`, hidden: true }, [h('span')])
+    return h('div', { class: `box ${kind}`, hidden: true }, [
+      h('span'),
+      h('b', { class: 'drag-hint' }, [dragGrip(), 'Тяните']),
+    ])
+  }
+
+  function dragGrip() {
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg')
+    svg.setAttribute('viewBox', '0 0 10 10')
+    svg.setAttribute('width', '10')
+    svg.setAttribute('height', '10')
+    svg.setAttribute('aria-hidden', 'true')
+    for (const [cx, cy] of [[2, 2], [2, 5], [2, 8], [6, 2], [6, 5], [6, 8]]) {
+      const dot = document.createElementNS('http://www.w3.org/2000/svg', 'circle')
+      dot.setAttribute('cx', String(cx))
+      dot.setAttribute('cy', String(cy))
+      dot.setAttribute('r', '1.15')
+      dot.setAttribute('fill', 'currentColor')
+      svg.append(dot)
+    }
+    return svg
   }
 
   function singleColor(value) {
@@ -3214,6 +4911,7 @@
       trash: 'M6 2.2h4l.4 1.3H13V5H3V3.5h2.6L6 2.2ZM4.3 6h1.1l.35 7h4.5l.35-7h1.1l-.45 8.2a.6.6 0 0 1-.6.6H5.35a.6.6 0 0 1-.6-.6L4.3 6Z',
       copy: 'M6 2h6.2c.7 0 1.3.6 1.3 1.3v6.4h-1.2V3.4H6V2ZM3.2 4.2h6.6c.7 0 1.3.6 1.3 1.3v6.6c0 .7-.6 1.3-1.3 1.3H3.2c-.7 0-1.3-.6-1.3-1.3V5.5c0-.7.6-1.3 1.3-1.3Zm0 1.2v6.6h6.6V5.4H3.2Z',
       plus: 'M7.35 2.4h1.3v4.95h4.95v1.3H8.65v4.95h-1.3V8.65H2.4v-1.3h4.95V2.4Z',
+      grid: 'M2 2h5v5H2V2Zm7 0h5v5H9V2ZM2 9h5v5H2V9Zm7 0h5v5H9V9Z',
     }
     const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg')
     svg.setAttribute('viewBox', '0 0 16 16')

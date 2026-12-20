@@ -106,6 +106,68 @@ test('validate keeps a removal without style edits', () => {
   assert.equal(result.changes[0].removed, true)
 })
 
+test('prompt sends a comment when styles were not changed', () => {
+  const prompt = buildPrompt({
+    ...payload,
+    changes: [],
+    additions: [],
+    comment: 'Сделай кнопку заметнее',
+    focus: { selector: 'button.buy', component: 'BuyButton', text: 'Купить' },
+  })
+  assert.match(prompt, /## Комментарий/)
+  assert.match(prompt, /Сделай кнопку заметнее/)
+  assert.match(prompt, /Выбранный элемент: button\.buy/)
+  assert.match(prompt, /Стили не менялись/)
+})
+
+test('validate accepts a comment without style edits', () => {
+  const result = validatePayload({
+    projectPath: '/tmp/app',
+    changes: [],
+    comment: 'Сделай кнопку заметнее',
+    focus: { selector: 'button.buy', component: 'BuyButton', text: 'Купить' },
+  })
+  assert.equal(result.changes.length, 0)
+  assert.equal(result.comment, 'Сделай кнопку заметнее')
+  assert.equal(result.focus.selector, 'button.buy')
+})
+
 test('validate rejects an empty rework', () => {
   assert.throws(() => validatePayload({ projectPath: '/tmp/app', changes: [] }), PayloadError)
+})
+
+test('prompt describes a moved block', () => {
+  const prompt = buildPrompt({
+    ...payload,
+    changes: [],
+    additions: [],
+    moves: [{
+      fromSelector: 'section.list > div.card:nth-of-type(2)',
+      parentSelector: 'section.list',
+      beforeSelector: 'section.list > div.card:nth-of-type(1)',
+      place: 'before',
+      element: { tag: 'div', classes: ['card'], text: 'Цены', component: 'PriceCard' },
+      parent: { tag: 'section', classes: ['list'], text: 'Разделы' },
+      before: { tag: 'div', classes: ['card'], text: 'О нас' },
+    }],
+  })
+  assert.match(prompt, /## Порядок/)
+  assert.match(prompt, /div\.card «Цены», компонент PriceCard/)
+  assert.match(prompt, /Поставь сразу перед: div\.card «О нас»/)
+  assert.match(prompt, /Не копируй их/)
+})
+
+test('validate accepts a move without style edits', () => {
+  const result = validatePayload({
+    projectPath: '/tmp/app',
+    changes: [],
+    moves: [{
+      place: 'end',
+      element: { tag: 'div', text: 'Цены' },
+      parent: { tag: 'section', text: 'Разделы' },
+    }],
+  })
+  assert.equal(result.moves.length, 1)
+  assert.equal(result.moves[0].place, 'end')
+  assert.equal(result.moves[0].before, null)
 })

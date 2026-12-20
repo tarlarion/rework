@@ -6,7 +6,8 @@ export function buildPrompt(payload) {
     `Заголовок: ${payload.pageTitle || 'без заголовка'}`,
     `Экран: ${payload.viewport.width}×${payload.viewport.height}, схема ${payload.colorScheme}.`,
     '',
-    'Меняй только перечисленные CSS-свойства, содержимое, новые элементы и удаления.',
+    'Меняй перечисленные CSS-свойства, содержимое, новые элементы, удаления и порядок блоков.',
+    'Если есть комментарий, выполни его. Без правок стилей делай только то, о чём просит комментарий.',
     'Сохрани способ стилизации, который уже используется у этого элемента: Tailwind, CSS modules, styled-components, обычный CSS или inline.',
     'Не меняй текст и атрибуты, если их нет в блоке содержимого. Не рефакторь соседний код.',
     'Область «компонент» меняет общий стиль всех экземпляров. Область «этот» меняет только указанный элемент.',
@@ -16,6 +17,22 @@ export function buildPrompt(payload) {
     'В конце коротко перечисли изменённые файлы и свойства.',
     '',
   ]
+
+  const comment = typeof payload.comment === 'string' ? payload.comment.trim() : ''
+  if (comment) {
+    lines.push('## Комментарий')
+    lines.push(comment)
+    const focus = payload.focus && typeof payload.focus === 'object' ? payload.focus : null
+    if (focus?.selector) lines.push(`Выбранный элемент: ${focus.selector}`)
+    if (focus?.component) lines.push(`Компонент: ${focus.component}`)
+    if (focus?.text) lines.push(`Текст элемента: «${focus.text}»`)
+    const moves = Array.isArray(payload.moves) ? payload.moves : []
+    const hasEdits = payload.changes.length > 0 || (Array.isArray(payload.additions) && payload.additions.length > 0) || moves.length > 0
+    lines.push(hasEdits
+      ? 'Сначала примени перечисленные правки. Комментарий выполни дополнительно и не отменяй эти правки.'
+      : 'Стили не менялись. Сделай только то, о чём просит комментарий, для выбранного элемента.')
+    lines.push('')
+  }
 
   payload.changes.forEach((change, index) => {
     lines.push(`## ${index + 1}. ${change.selector || change.tag || 'элемент'}`)
@@ -89,5 +106,33 @@ export function buildPrompt(payload) {
     })
   }
 
+  const moves = Array.isArray(payload.moves) ? payload.moves : []
+  if (moves.length) {
+    lines.push('## Порядок')
+    lines.push('Переставь эти элементы в разметке. Не копируй их и не создавай новые.')
+    lines.push('Ищи элемент, родителя и соседа по тексту, классам и компоненту. Селектор только подсказка: порядковый номер мог измениться.')
+    lines.push('Это один конкретный экземпляр. Не меняй порядок в других копиях компонента.')
+    lines.push('Родитель ниже — новое место. Если элемент был в другом родителе, перенеси его внутрь этого.')
+    moves.forEach((item, index) => {
+      const name = moveLabel(item.element)
+      const parent = moveLabel(item.parent)
+      lines.push(`### ${index + 1}. ${name}`)
+      lines.push(`Родитель: ${parent}`)
+      if (item.place === 'before' && item.before) lines.push(`Поставь сразу перед: ${moveLabel(item.before)}`)
+      else lines.push('Поставь последним внутри родителя.')
+      if (item.fromSelector) lines.push(`Где был: ${item.fromSelector}`)
+      lines.push('')
+    })
+  }
+
   return lines.join('\n')
+}
+
+function moveLabel(item) {
+  if (!item || typeof item !== 'object') return 'элемент'
+  const tag = item.tag || 'элемент'
+  const classes = Array.isArray(item.classes) && item.classes.length ? `.${item.classes.slice(0, 2).join('.')}` : ''
+  const text = item.text ? ` «${item.text}»` : ''
+  const component = item.component ? `, компонент ${item.component}` : ''
+  return `${tag}${classes}${text}${component}`
 }

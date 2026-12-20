@@ -143,7 +143,8 @@ async function startRework(body) {
     return jobView(job)
   }
 
-  console.log(`Rework ${job.id}: ${payload.changes.length} элем., ${payload.additions.length} нов. → ${payload.projectPath}`)
+  const note = [payload.comment ? 'комментарий' : '', payload.moves?.length ? `${payload.moves.length} перест.` : ''].filter(Boolean).join(', ')
+  console.log(`Rework ${job.id}: ${payload.changes.length} элем., ${payload.additions.length} нов.${note ? `, ${note}` : ''} → ${payload.projectPath}`)
   void runAgent(job, payload, apiKey)
   return jobView(job)
 }

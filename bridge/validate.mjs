@@ -22,7 +22,9 @@ export function validatePayload(body) {
     .map(sanitizeChange)
     .filter((change) => change.edits.length > 0 || change.content.length > 0 || change.removed)
   const additions = sanitizeAdditions(body.additions)
-  if (changes.length === 0 && additions.length === 0) throw new PayloadError('Нет изменений')
+  const moves = sanitizeMoves(body.moves)
+  const comment = clip(body.comment, 4000).trim()
+  if (changes.length === 0 && additions.length === 0 && moves.length === 0 && !comment) throw new PayloadError('Нет изменений')
 
   const viewport = body.viewport && typeof body.viewport === 'object'
     ? { width: finite(body.viewport.width), height: finite(body.viewport.height) }
@@ -36,6 +38,25 @@ export function validatePayload(body) {
     viewport,
     changes,
     additions,
+    moves,
+    comment,
+    focus: sanitizeFocus(body.focus),
+  }
+}
+
+function sanitizeFocus(focus) {
+  if (!focus || typeof focus !== 'object' || Array.isArray(focus)) return null
+  const selector = clip(focus.selector, 400)
+  if (!selector) return null
+  return {
+    selector,
+    tag: clip(focus.tag, 40),
+    id: clip(focus.id, 120),
+    classes: stringList(focus.classes, 12, 80),
+    text: clip(focus.text, 160),
+    component: clip(focus.component, 80),
+    framework: sanitizeFramework(focus.framework),
+    scope: focus.scope === 'instance' ? 'instance' : 'component',
   }
 }
 
@@ -70,6 +91,46 @@ function sanitizeContent(list) {
       to: clip(item?.to, 2000),
     }
   }).filter(Boolean)
+}
+
+function sanitizeMoves(list) {
+  if (list == null) return []
+  if (!Array.isArray(list)) throw new PayloadError('Некорректный порядок элементов')
+  if (list.length > 40) throw new PayloadError('Слишком много перестановок')
+  return list.map(sanitizeMove).filter(Boolean)
+}
+
+function sanitizeMove(item) {
+  if (!item || typeof item !== 'object') return null
+  const element = sanitizeMoveTarget(item.element)
+  const parent = sanitizeMoveTarget(item.parent)
+  if (!element || !parent) return null
+  const place = item.place === 'before' ? 'before' : 'end'
+  const before = place === 'before' ? sanitizeMoveTarget(item.before) : null
+  if (place === 'before' && !before) return null
+  return {
+    fromSelector: clip(item.fromSelector, 400),
+    parentSelector: clip(item.parentSelector, 400),
+    beforeSelector: clip(item.beforeSelector, 400),
+    place,
+    element,
+    parent,
+    before,
+  }
+}
+
+function sanitizeMoveTarget(item) {
+  if (!item || typeof item !== 'object') return null
+  const tag = clip(item.tag, 40)
+  if (!tag) return null
+  return {
+    tag,
+    id: clip(item.id, 120),
+    classes: stringList(item.classes, 12, 80),
+    text: clip(item.text, 160),
+    component: clip(item.component, 80),
+    framework: sanitizeFramework(item.framework),
+  }
 }
 
 function sanitizeAdditions(list) {
