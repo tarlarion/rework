@@ -137,6 +137,8 @@
   let inlineHold = false
   let openChoice = null
   let drag = null
+  let followToken = 0
+  let commentEpoch = 0
   let gridListTimer = 0
   const gridShown = new Set()
   const gridColor = new WeakMap()
@@ -507,7 +509,7 @@
       return
     }
     if (event.shiftKey) {
-      const target = uppermost(hit)
+      const target = shiftTarget(hit)
       if (target) select(target, { toggle: true })
       return
     }
@@ -529,12 +531,17 @@
 
   selectedBox.addEventListener('pointerdown', (event) => {
     if (event.button !== 0 || event.target.closest('.handle, .tool, .picker')) return
-    if (!state.inspecting || !state.enabled || state.sending) return
+    if (!state.inspecting || !state.enabled) return
     const selected = state.sessions.get(state.selectedKey)?.el
     if (!selected?.isConnected) return
     event.preventDefault()
     event.stopPropagation()
     const hit = pageTarget(event.clientX, event.clientY)
+    if (event.shiftKey) {
+      const target = shiftTarget(hit)
+      if (target) select(target, { toggle: true })
+      return
+    }
     drag = {
       el: selected,
       startX: event.clientX,
@@ -664,7 +671,7 @@
   }
 
   function canDrag(el) {
-    if (!canSelect(el) || state.sending || el === document.body) return false
+    if (!canSelect(el) || el === document.body) return false
     if (el.namespaceURI === 'http://www.w3.org/2000/svg') return false
     const parent = el.parentElement
     if (!parent || parent === document.documentElement) return false
@@ -717,6 +724,41 @@
     if (commit && current.slot) applySlot(current.el, current.slot, current)
     else restoreHomes(current)
     scheduleSync()
+  }
+
+  function shiftTarget(hit) {
+    if (!(hit instanceof Element)) return null
+    const current = state.sessions.get(state.selectedKey)?.el
+    if (!current?.isConnected) return deepest(hit)
+    if (hit === current || current.contains(hit)) return drillTarget(current, hit) || current
+    const sibling = siblingOf(hit, current.parentElement)
+    if (sibling) return sibling
+    let ancestor = current.parentElement
+    while (ancestor && ancestor !== document.body && ancestor !== document.documentElement) {
+      const match = siblingOf(hit, ancestor)
+      if (match) return match
+      ancestor = ancestor.parentElement
+    }
+    return deepest(hit)
+  }
+
+  function siblingOf(hit, parent) {
+    if (!parent) return null
+    let node = hit
+    while (node && node !== document.body && node !== document.documentElement) {
+      if (node.parentElement === parent && canSelect(node)) return node
+      node = node.parentElement
+    }
+    return null
+  }
+
+  function deepest(hit) {
+    let node = hit
+    while (node && node !== document.body && node !== document.documentElement) {
+      if (canSelect(node)) return node
+      node = node.parentElement
+    }
+    return null
   }
 
   function drillTarget(selected, hit) {
@@ -1030,7 +1072,7 @@
   }
 
   function nudgeSelected(event) {
-    if (isTyping() || state.sending || state.inline || drag?.active) return false
+    if (isTyping() || state.inline || drag?.active) return false
     const sessions = selectedSessions()
     if (!sessions.length) return false
     const step = event.shiftKey ? 8 : 1
@@ -4091,10 +4133,7 @@
     countNode.hidden = count === 0
     countNode.textContent = String(count)
     reworkButton.setAttribute('aria-label', `Rework, ${count}`)
-    reworkButton.setAttribute('aria-busy', state.sending ? 'true' : 'false')
-    inspectButton.disabled = state.sending
-    reworkButton.disabled = state.sending
-    resetButton.disabled = state.sending
+    reworkButton.setAttribute('aria-busy', 'false')
     chrome.runtime.sendMessage({ type: 'rework:badge', count: state.enabled ? count : 0 }).catch(() => {})
   }
 
@@ -4182,6 +4221,7 @@
   }
 
   async function restoreDraft(finalPass) {
+    const epoch = commentEpoch
     let response
     try {
       response = await chrome.runtime.sendMessage({ type: 'rework:draft:get' })
@@ -4189,7 +4229,7 @@
       return
     }
     const draft = response?.draft
-    if (draft && !Array.isArray(draft) && typeof draft.comment === 'string' && !state.comment) {
+    if (epoch === commentEpoch && draft && !Array.isArray(draft) && typeof draft.comment === 'string' && !state.comment) {
       state.comment = draft.comment
       commentInput.value = draft.comment
     }
@@ -4312,7 +4352,6 @@
   }
 
   async function sendRework() {
-    if (state.sending) return
     const changes = collectChanges()
     const additions = collectAdditions()
     const moves = collectMoves()
@@ -4326,50 +4365,47 @@
       return
     }
     saveSettings()
-    state.sending = true
-    state.waitEls = waitTargets()
+    const body = {
+      projectPath,
+      pageUrl: location.href,
+      pageTitle: document.title,
+      viewport: { width: window.innerWidth, height: window.innerHeight },
+      colorScheme: window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light',
+      changes,
+      additions,
+      moves,
+      comment,
+      focus: selectionFocus(),
+    }
+    const token = ++followToken
+    commitSent()
     updateDock()
     scheduleSync()
     setStatus('Отправляю правки…', 'info')
     try {
-      const response = await api('/rework', {
-        method: 'POST',
-        body: {
-          projectPath,
-          pageUrl: location.href,
-          pageTitle: document.title,
-          viewport: { width: window.innerWidth, height: window.innerHeight },
-          colorScheme: window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light',
-          changes,
-          additions,
-          moves,
-          comment,
-          focus: selectionFocus(),
-        },
-      })
+      const response = await api('/rework', { method: 'POST', body })
+      if (token !== followToken) return
       if (!response.body?.jobId) throw new Error(response.body?.error || 'Мост не принял запрос')
-      const job = response.body.status === 'running' ? await poll(response.body.jobId) : response.body
+      const job = response.body.status === 'running' ? await poll(response.body.jobId, token) : response.body
+      if (token !== followToken) return
       if (job.status === 'finished') {
-        commitSent()
+        clearSentComment(comment)
         setStatus(short(job.summary || 'Готово, правки применены в коде'), 'ok')
         return
       }
       if (job.status === 'saved') {
+        clearSentComment(comment)
         setStatus(job.error || 'Запрос сохранён в проекте', 'warn')
         return
       }
       throw new Error(job.error || 'Не удалось применить правки')
     } catch (error) {
+      if (token !== followToken) return
       setStatus(error instanceof Error ? error.message : 'Не удалось отправить', 'error')
-    } finally {
-      state.sending = false
-      state.waitEls = []
-      updateDock()
-      scheduleSync()
     }
   }
 
-  async function poll(jobId) {
+  async function poll(jobId, token) {
     const started = Date.now()
     while (Date.now() - started < 20 * 60 * 1000) {
       await delay(1500)
@@ -4377,12 +4413,25 @@
       const job = response.body
       if (!job || job.error === 'Задача не найдена') throw new Error('Мост потерял задачу')
       if (job.status === 'running') {
-        setStatus('Агент применяет правки в проекте…', 'info')
+        if (token === followToken) setStatus('Агент применяет правки в проекте…', 'info')
         continue
       }
       return job
     }
     throw new Error('Агент ещё работает. Откройте папку проекта в Cursor.')
+  }
+
+  function clearComment() {
+    commentEpoch += 1
+    state.comment = ''
+    commentInput.value = ''
+  }
+
+  function clearSentComment(sent) {
+    if (!sent || commentInput.value.trim() !== sent) return
+    clearComment()
+    updateDock()
+    persistDraft()
   }
 
   function commitSent() {
@@ -4412,8 +4461,7 @@
     }
     state.additions = []
     state.moves = []
-    state.comment = ''
-    commentInput.value = ''
+    clearComment()
     const selected = state.sessions.get(state.selectedKey)
     if (selected) renderFields(selected)
     chrome.runtime.sendMessage({ type: 'rework:draft', draft: null }).catch(() => {})
@@ -4594,7 +4642,7 @@
   }
 
   function startResize(event, name) {
-    if (event.button !== 0 || state.sending) return
+    if (event.button !== 0) return
     const sessions = selectedSessions()
     if (!sessions.length) return
     event.preventDefault()

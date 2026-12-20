@@ -122,11 +122,18 @@ function draftKey(sender) {
   return sender.tab?.id ? `draft:${sender.tab.id}` : ''
 }
 
-async function saveDraft(sender, draft) {
+const draftTail = new Map()
+
+function saveDraft(sender, draft) {
   const key = draftKey(sender)
-  if (!key) return
-  if (!draft) await chrome.storage.session.remove(key)
-  else await chrome.storage.session.set({ [key]: draft })
+  if (!key) return Promise.resolve()
+  const prev = draftTail.get(key) || Promise.resolve()
+  const next = prev.then(async () => {
+    if (!draft) await chrome.storage.session.remove(key)
+    else await chrome.storage.session.set({ [key]: draft })
+  })
+  draftTail.set(key, next.catch(() => {}))
+  return next
 }
 
 async function readDraft(sender) {

@@ -102,18 +102,10 @@ function jobView(job) {
   }
 }
 
-function runningJob() {
-  for (const job of jobs.values()) {
-    if (job.status === 'running') return job
-  }
-  return null
-}
+const queue = []
+let pumping = false
 
 async function startRework(body) {
-  if (runningJob()) {
-    throw Object.assign(new Error('Уже применяю предыдущий Rework. Дождитесь окончания.'), { status: 409 })
-  }
-
   const payload = validatePayload(body)
   payload.projectPath = resolveProject(payload.projectPath)
 
@@ -145,8 +137,23 @@ async function startRework(body) {
 
   const note = [payload.comment ? 'комментарий' : '', payload.moves?.length ? `${payload.moves.length} перест.` : ''].filter(Boolean).join(', ')
   console.log(`Rework ${job.id}: ${payload.changes.length} элем., ${payload.additions.length} нов.${note ? `, ${note}` : ''} → ${payload.projectPath}`)
-  void runAgent(job, payload, apiKey)
+  queue.push({ job, payload, apiKey })
+  void pump()
   return jobView(job)
+}
+
+async function pump() {
+  if (pumping) return
+  pumping = true
+  try {
+    while (queue.length) {
+      const next = queue.shift()
+      await runAgent(next.job, next.payload, next.apiKey)
+    }
+  } finally {
+    pumping = false
+    if (queue.length) void pump()
+  }
 }
 
 async function runAgent(job, payload, apiKey) {
